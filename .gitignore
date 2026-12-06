@@ -7,3 +7,15 @@ uploads/
 __pycache__/
 *.pyc
 docs/
+
+# Local web state and deployment secrets
+config/
+secrets/
+.env.*
+!.env.example
+*service-account*.json
+docker-compose.override.yml
+api_keys.json
+web-jobs.sqlite3*
+web-jobs.lock
+.reconcile-work/

@@ -1,0 +1,87 @@
+{% extends "base.html" %}
+{% block title %}Storage - Sermon Transcribe{% endblock %}
+{% block head %}<link rel="stylesheet" href="{{ url_for('static', filename='css/storage.css') }}">{% endblock %}
+{% block content %}
+<main class="st-page st-page-narrow st-storage" data-storage-csrf="{{ csrf }}">
+    <h1>Storage</h1>
+    {% if unavailable %}
+    <p>Set AUTH_USERNAME and AUTH_PASSWORD in the deployment configuration to use storage integrations.</p>
+    {% else %}
+    <form id="storage-settings">
+        {% for name, label in providers.items() %}
+        {% set config = settings[name] %}
+        <section class="st-card">
+            <h2>{{ label }}</h2>
+            <p>{{ 'Credential configuration detected.' if credentials[name] else 'Credentials need to be supplied in the deployment configuration.' }}</p>
+            <div class="st-storage-grid">
+                <label><input type="checkbox" name="{{ name }}.enabled" {{ 'checked' if config.enabled }}> Enable provider</label>
+                <label><input type="checkbox" name="{{ name }}.automatic" {{ 'checked' if config.automatic }}> Upload after processing</label>
+                {% if name == 'drive' %}
+                <label>Shared Drive ID <input class="st-input" name="drive.shared_drive" value="{{ config.shared_drive }}"></label>
+                <label>Parent folder ID <input class="st-input" name="drive.parent" value="{{ config.parent }}"></label>
+                {% else %}
+                <label>Bucket <input class="st-input" name="r2.bucket" value="{{ config.bucket }}"></label>
+                <label>Region <input class="st-input" name="r2.region" value="{{ config.region }}"></label>
+                <label>Object key prefix <input class="st-input" name="r2.prefix" value="{{ config.prefix }}"></label>
+                <p>The HTTPS endpoint is set by the deployment configuration.</p>
+                {% endif %}
+                <label>Destination folder template <input class="st-input" name="{{ name }}.directory" value="{{ config.directory }}"></label>
+                <label>Filename patterns, separated by commas <input class="st-input" name="{{ name }}.patterns" value="{{ config.patterns }}"></label>
+                <label>Existing files
+                    <select class="st-select" name="{{ name }}.existing">
+                        <option value="skip_identical" {{ 'selected' if config.existing == 'skip_identical' }}>Skip verified identical files</option>
+                        <option value="conflict" {{ 'selected' if config.existing == 'conflict' }}>Report every existing file as a conflict</option>
+                    </select>
+                </label>
+                <label>Upload attempts <input class="st-input" type="number" min="1" max="6" required name="{{ name }}.attempts" value="{{ config.attempts }}"></label>
+                <label><input type="checkbox" name="{{ name }}.verify" {{ 'checked' if config.verify }}> Verify uploads after writing</label>
+            </div>
+            <button class="st-btn st-btn-secondary" type="button" data-test-provider="{{ name }}">Test saved connection</button>
+        </section>
+        {% endfor %}
+        <section class="st-card">
+            <h2>Retention and archive operations</h2>
+            <div class="st-storage-grid">
+                <label>Local retention in days (0 keeps files)
+                    <input class="st-input" type="number" min="0" max="3650" required name="operations.retention_days" value="{{ settings.operations.retention_days }}">
+                </label>
+                <label>Reconcile every N hours (0 disables scheduling)
+                    <input class="st-input" type="number" min="0" max="8760" required name="operations.reconcile_hours" value="{{ settings.operations.reconcile_hours }}">
+                </label>
+                <label><input type="checkbox" name="operations.manifest" {{ 'checked' if settings.operations.manifest }}> Generate a media manifest</label>
+                <label>Manifest object key <input class="st-input" name="operations.manifest_key" value="{{ settings.operations.manifest_key }}"></label>
+            </div>
+            <button type="submit" class="st-btn st-btn-primary">Save storage settings</button>
+            <p id="storage-message" role="status"></p>
+        </section>
+    </form>
+
+    <section class="st-card" id="archive-operations">
+        <h2>Historical archive</h2>
+        <p>Check the Drive archive against R2 or copy missing files. Enter a year or month to limit the scan.</p>
+        <label>Archive scope <input id="archive-scope" class="st-input" placeholder="All years, or YYYY/MM" maxlength="7"></label>
+        <div class="st-storage-actions">
+            <button class="st-btn st-btn-secondary" type="button" data-operation="dry_run">Check archive</button>
+            <button class="st-btn st-btn-primary" type="button" data-operation="sync">Synchronise missing files</button>
+            <button class="st-btn st-btn-secondary" type="button" data-operation="manifest">Regenerate manifest</button>
+        </div>
+        <p id="archive-message" role="status"></p>
+        <label>Recent operation <select id="storage-runs" class="st-select"></select></label>
+        <p id="run-message" role="status"></p>
+        <p id="run-counts"></p>
+        <div class="st-storage-table" hidden id="run-results">
+            <table>
+                <thead><tr><th>Google Drive path</th><th>R2 key</th><th>Size (bytes)</th><th>Result</th></tr></thead>
+                <tbody id="run-files"></tbody>
+            </table>
+        </div>
+        <div class="st-storage-actions">
+            <button class="st-btn st-btn-secondary" type="button" id="run-previous" hidden>Previous page</button>
+            <button class="st-btn st-btn-secondary" type="button" id="run-next" hidden>Next page</button>
+            <button class="st-btn st-btn-secondary" type="button" id="run-retry" hidden>Retry operation</button>
+        </div>
+    </section>
+    {% endif %}
+</main>
+{% endblock %}
+{% block scripts %}{% if not unavailable %}<script src="{{ url_for('static', filename='js/storage.js') }}"></script>{% endif %}{% endblock %}

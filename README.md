@@ -122,6 +122,59 @@ MODEL_CACHE_DIR=./model_cache
 - `medium` - High quality (~1.5GB)
 - `large-v3` - Best quality (~2.9GB, default for GPU)
 
+## Storage and distribution
+
+The web app can archive processed sermons in a Google Workspace Shared Drive and distribute selected files directly to Cloudflare R2. Providers, automatic distribution, scheduled reconciliation, manifest generation, and automatic cleanup are off by default. Standalone processing and existing file and ZIP downloads are available with the providers disabled.
+
+### Upgrade a self-hosted deployment
+
+1. Stop the current web container and back up its uploads, outputs, configuration, and deployment secrets. Preserve the existing `/app/uploads`, `/app/output`, and `/app/config` mounts and their contents. With Compose, the host directories are set by `UPLOAD_DIR`, `OUTPUT_DIR`, and `CONFIG_DIR`. With `docker run`, bind-mount the same paths and set `CONFIG_DIR=/app/config`.
+2. Rebuild with `docker compose up -d --build`, including your existing CPU or GPU Compose files. For Drive, add `-f docker-compose.storage.example.yml` after the base and any GPU file, or copy that example to a private Compose override. Set `SERMON_DRIVE_CREDENTIALS_HOST_FILE` to the real JSON file on the Docker host if it differs from the example.
+3. Set a strong `AUTH_PASSWORD`, keep a stable `SECRET_KEY` in private configuration, and set `SESSION_COOKIE_SECURE=true` when serving over HTTPS. Sign in with the configured account. Open **Storage**. Each integration can be enabled independently. Save the destination with automatic uploads cleared, test the saved connection, and manually distribute a completed test job. Enable automatic uploads after verifying the test results.
+4. SQLite state is created automatically under the existing config mount as `web-jobs.sqlite3`. Previous output directories are imported for downloads and optional manual distribution. Imported jobs are excluded from automatic retention until processed again. Older jobs are never uploaded merely because a provider was enabled.
+
+Use one web process per config volume on a local filesystem that supports SQLite WAL and file locks. An Unraid share should keep the database on local storage with working file locks. Stop the web process before backing up the full config, uploads, and outputs together, or use SQLite's backup API for a live database snapshot. Restore all three mounts together so job paths, checksums, and Drive ID reservations agree with the files. Keep the service account key and S3 secrets backed up separately from public artifacts. An interrupted upload or archive run is queued on restart. An interrupted transcription is marked failed and can be reprocessed using the saved source or summary checkpoint.
+
+### Google Drive
+
+1. Create or select a project in Google Cloud Console and enable the Google Drive API under **APIs & Services**. Create a dedicated service account in **IAM & Admin → Service Accounts**. Create a JSON key and place it in a restricted local directory. Mount it read-only in the container and set `SERMON_DRIVE_CREDENTIALS_FILE` to the in-container path. [Google service account key setup](https://docs.cloud.google.com/iam/docs/keys-create-delete)
+2. In Google Drive, add the service account email to a dedicated Shared Drive or grant access to the required archive location if your Workspace policies allow that. For folder and file creation through the Drive API, start with the Shared Drive **Contributor** role (`writer`). For historical source reads only, **Viewer** is sufficient where downloads are permitted. The service account needs to list the configured Shared Drive and read the parent folder. A restrictive Workspace external-sharing policy may require a dedicated Shared Drive accessible to the service account. [Shared Drive permissions](https://developers.google.com/workspace/drive/api/guides/about-shareddrives)
+3. Get the Shared Drive ID by opening its root and copying the ID from the URL or the Drive API. Get the destination folder ID from its `/folders/…` URL. Use the Shared Drive ID for both fields when storing directly at its root. Set the IDs in **Storage → Google Drive**, save, and select **Test saved connection**. The test lists the folder and reports the advertised ability to add children. Use a manual upload in a test folder to prove write access.
+
+The OAuth scope grants the service account's token the ability to call Drive methods. The Shared Drive role determines the files and folders the service account can actually access. Archival uses `drive` because it must create files and folders and inspect existing files, including items created by other people. The per-file `drive.file` scope cannot cover that historical inventory. Historical reconciliation opens Drive with `drive.readonly`. Runtime authentication uses the dedicated service account directly. [Drive OAuth scopes](https://developers.google.com/workspace/drive/api/guides/api-specific-auth)
+
+For access errors, confirm that the Drive API is enabled in the service account's project, the file is readable inside the container, the two IDs refer to the same Shared Drive, the key is current, and membership or folder sharing grants access. A missing folder response may indicate either an incorrect ID or restricted access. An organisation policy may restrict creating user-managed service account keys.
+
+### Cloudflare R2
+
+1. In the R2 dashboard, create dedicated S3 credentials with **Object Read & Write** scoped to the target bucket. Set `SERMON_R2_ACCESS_KEY_ID`, `SERMON_R2_SECRET_ACCESS_KEY`, and `SERMON_R2_ENDPOINT` in private deployment configuration. The normal endpoint is `https://ACCOUNT_ID.r2.cloudflarestorage.com`. Use the matching jurisdictional endpoint for a jurisdictional bucket. Supply `SERMON_R2_SESSION_TOKEN` when using temporary credentials. [R2 S3 authentication](https://developers.cloudflare.com/r2/api/tokens/)
+2. Enter the existing bucket, region (use `auto` for R2), object key prefix, and folder template in **Storage → Cloudflare R2 / S3**. Save and run the connection test. This tests bucket listing at the chosen prefix. Distribute a completed test job to verify object write and read access.
+
+The app uses bucket listing, object HEAD and PUT, multipart initiation, part upload, completion and abort, and object GET for manifest comparison. It needs no account- or bucket-administration privileges. Standard bucket-scoped Object Read & Write credentials grant broader object write access than the app uses. Where narrower authorization is needed, use temporary credentials scoped to the required actions and object paths or prefixes. Include the manifest key when granting prefix-restricted access. Temporary credentials require rotation before expiry. Treat IP restrictions as provider- and credential-specific, verify their enforcement against the S3 credentials in use, and apply network egress controls where needed. [R2 temporary credentials](https://developers.cloudflare.com/r2/examples/authenticate-r2-temp-credentials/)
+
+The endpoint is a trusted HTTPS origin configured by the deployer. Set it to the provider's S3 API endpoint and retain certificate validation. The Storage form has no endpoint or credential fields. S3-compatible servers must support conditional PUT and conditional multipart completion for safe creates. For signature or access failures, check the endpoint, region, exact bucket spelling, key pair, session token, expiry, and bucket scope. HTTP 403 can also mean that the credential cannot list the configured prefix or check whether an object is present. [R2 conditional operations](https://developers.cloudflare.com/r2/api/s3/conditional-operations/)
+
+### Processing and file selection
+
+Upload a WAV and keep the existing M4A, FLAC, and AI summary options selected for the full workflow. Enter the recording date for each upload when needed. Recognised filename dates include `2026-12-06`, `2026_12_06`, `2026.12.06` and `20261206`. Date-based destinations require an unambiguous recording date. If the app cannot infer one, enter it on the job's **Distribution** page and retry. The date is locked after an upload attempt may have committed.
+
+-  Folder templates append the original generated filename to a path using `{year}`, `{month}`, and `{day}`. With prefix `sermons` and template `{year}/{month}`, a recording dated 6 December 2026 can produce `sermons/2026/12/sermon.m4a`. Leave the directory template empty to place files directly under the configured Drive parent or R2 prefix.
+-  File patterns are comma-separated, case-insensitive shell globs. Drive defaults to `*.wav,*.m4a,*.flac,*.txt,*.json` across the recorded final artifacts. R2 defaults to `*.m4a,*_summary.txt`. ZIPs are created for downloads on demand. Temporary files remain local.
+-  **Distribution** lists the processing stages separately from storage outcomes. Failed requests can be retried per provider against the saved destination and file selection. Files already recorded as uploaded or verified identical are skipped during that retry. Credentials are read from the current deployment. Keep the R2 endpoint stable while uploads are pending or being retried. Reprocessing generates a new set of results and may encounter destination conflicts if files changed. If you trimmed a recording in the review screen, upload the edited audio as a new source to distribute a consistent set of artifacts.
+-  Both providers default to skipping verified identical files and reporting differing or unverifiable content as a conflict. A stricter existing-file policy can report all existing entries as conflicts. Resolve conflicts by inspecting the existing remote file or using a distinct destination for the new sermon. Drive names are not unique. The app reports ambiguity, reserves Drive IDs before create requests, and serializes storage work in its single worker. Other Drive clients can still create same-name entries concurrently.
+-  Drive checks file size and its published checksum. R2 checks MD5 on transmitted data or individual parts and verifies the committed size and available checksum metadata. A multipart ETag is never interpreted as a full-file MD5. Unverified uploads block automatic local cleanup. For transient errors, the app uses the configured attempt count with exponential delays and respects bounded provider retry delays.
+-  Local retention is measured from processing or the last successful distribution stage, whichever is later. A value of zero keeps files indefinitely. Cleanup only touches managed job directories after all enabled providers have succeeded or legitimately skipped, and all uploaded files have been verified. Incomplete jobs are retained. The dashboard indicates expiration. Regenerate expired files by uploading the original source again.
+
+### Historical reconciliation
+
+Enable both providers, then use **Storage → Historical archive**. Start with **Check archive**, optionally entering a year such as `2026` or a month such as `2026/12`. Blank scans the configured Drive parent recursively. The check shows counts, source paths, destination keys, and estimated transfer bytes. It only lists and compares remote data. A legacy R2 object with no comparable checksum is reported as existing and unverified. Duplicate Drive paths and mismatches are flagged for review.
+
+Choose **Synchronise missing files** to copy only absent objects, using the configured R2 prefix and the relative Drive path. This preserves historical layout without applying the new-upload folder template. A retry reruns the scoped check and copies the remaining missing files. Existing objects are preserved. Drive shortcuts and native Workspace documents are ignored. Transfers use bounded chunks and one app-managed temporary file per transfer. Allow enough free disk space for the largest selected file, up to 32 GiB. An inventory is limited to 50,000 entries per provider per run. Use smaller scopes for larger archives. Setting a nonzero reconciliation interval enables in-app missing-file synchronisation. Only one archive or manifest operation runs at a time.
+
+### Media manifest
+
+Enable manifest generation and choose an object key such as `sermons/manifest.json`. Use **Regenerate manifest** for a manual refresh. Successful R2 distribution or reconciliation can refresh the manifest automatically. It inventories actual R2 audio under the configured prefix and links an M4A to a single same-folder `_summary.txt` with a matching stem. A missing or ambiguous summary produces `null`. The generic JSON schema uses `version: 1` and a `media` array ordered by object key. Each record has `path`, `filename`, `size` in bytes, `modified` in ISO 8601 where available, and `summary_path`. It contains no transcript text, Drive identifiers, or credentials. An update uses a conditional write and preserves objects the app does not own.
+
 ## Command Line Usage
 
 ### Local Transcription
@@ -327,7 +380,7 @@ Run `docker compose logs -f audio-transcribe-web` on the Docker host to see **AI
 
 ### Tests
 
-Run the mocked AI provider tests with `PYTHONPATH=src python -m unittest discover -s tests -v`. They use temporary files and require no API keys or model downloads.
+Run `PYTHONPATH=src python -m unittest discover -s tests -v`. For the full suite, install the web and Whisper dependencies from the [CPU Dockerfile](Dockerfile.cpu), the [storage requirements](requirements-storage.txt), and FFmpeg. Tests use temporary files and mocked storage, AI, and Whisper calls. The web audio test runs FFmpeg against a generated WAV.
 
 ### Hugging Face Token (Optional)
 

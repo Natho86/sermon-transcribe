@@ -4,7 +4,8 @@
 This repository currently contains a minimal setup with only `README.md` at the root. No source, tests, or assets are present yet. When adding code, keep it organized and predictable (for example, place application code under `src/`, tests under `tests/`, and small data/assets under `assets/`).
 
 ## Build, Test, and Development Commands
-No build or runtime commands are defined in the repository at this time. If you add tooling, document the exact commands here with short explanations (for example, `python -m audio_transcribe` to run locally, or `pytest` to execute tests).
+-  `docker compose up -d --build` builds and runs the web app using deployment settings in `.env`.
+-  `PYTHONPATH=src python -m unittest discover -s tests -v` runs the test suite. The full suite requires the web and storage dependencies and FFmpeg as described in the README.
 
 ## Coding Style & Naming Conventions
 No formatting or linting tools are configured yet. Until tooling is added:
@@ -14,7 +15,7 @@ No formatting or linting tools are configured yet. Until tooling is added:
 If you introduce a formatter or linter, specify the command (for example, `ruff format` or `black .`) and adhere to it consistently.
 
 ## Testing Guidelines
-No test framework or coverage requirements are configured. If tests are added, place them under `tests/` and name files with a clear suffix (for example, `test_transcription.py`). Document the test runner command and any required test data.
+Place unittest tests under `tests/` as `test_*.py`. Storage tests use mocked provider APIs and temporary files without production credentials.
 
 ## Commit & Pull Request Guidelines
 The Git history only includes an initial commit, so no established convention exists. Use concise, imperative commit subjects (for example, "Add transcription CLI") and include a short body when behavior changes are non-obvious. For pull requests, include a summary of changes, any relevant usage notes, and sample inputs/outputs if the behavior affects transcription results.

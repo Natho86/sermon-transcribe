@@ -2,3 +2,15 @@
 .venv
 __pycache__/
 *.pyc
+.env*
+config/
+secrets/
+uploads/
+output/
+model_cache/
+*service-account*.json
+docker-compose.override.yml
+**/api_keys.json
+**/web-jobs.sqlite3*
+**/web-jobs.lock
+**/.reconcile-work/

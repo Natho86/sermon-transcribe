@@ -686,12 +686,14 @@
     loadExistingJobs();
 
     let folderJobTimer = null;
+    const storageAvailable = {{ storage_available | tojson }};
+    const recordingDates = new WeakMap();
 
     function scheduleFolderJobRefresh() {
         const hasActiveFolderJobs = Object.values(jobs).some(job =>
             job.folder_job && ['queued', 'processing', 'cancelling'].includes(job.status)
         );
-        if (folderJobTimer !== null || !hasActiveFolderJobs) return;
+        if (folderJobTimer !== null || (!hasActiveFolderJobs && !storageAvailable)) return;
 
         folderJobTimer = setTimeout(async () => {
             try {
@@ -701,7 +703,8 @@
                 let changed = false;
                 for (const job of data.jobs) {
                     const previous = jobs[job.job_id];
-                    if (!job.folder_job || !previous || previous.updated_at === job.updated_at) continue;
+                    if ((!storageAvailable && !job.folder_job) ||
+                        (previous && previous.updated_at === job.updated_at)) continue;
                     jobs[job.job_id] = job;
                     changed = true;
                 }
@@ -712,7 +715,7 @@
                 folderJobTimer = null;
                 scheduleFolderJobRefresh();
             }
-        }, 1500);
+        }, hasActiveFolderJobs ? 1500 : 4000);
     }
 
     const folderPanel = document.getElementById('folderProcessing');
@@ -984,7 +987,7 @@
 
             queueItem.innerHTML = `
                 <div class="st-queue-header">
-                    <div class="st-queue-filename">${file.name}</div>
+                    <div class="st-queue-filename"></div>
                     <div style="display: flex; align-items: center; gap: 10px;">
                         <div class="st-queue-status pending">Pending</div>
                         <button class="st-queue-remove" data-index="${index}" ${isUploading ? 'disabled' : ''} aria-label="Remove file">×</button>
@@ -996,6 +999,18 @@
                 <div class="st-queue-message">Size: ${formatBytes(file.size)}</div>
             `;
 
+            queueItem.querySelector('.st-queue-filename').textContent = file.name;
+            if (storageAvailable) {
+                const label = document.createElement('label');
+                label.textContent = 'Recording date (optional) ';
+                const date = document.createElement('input');
+                date.type = 'date';
+                date.value = recordingDates.get(file) || '';
+                date.disabled = isUploading;
+                date.addEventListener('input', () => recordingDates.set(file, date.value));
+                label.append(date);
+                queueItem.append(label);
+            }
             queueList.appendChild(queueItem);
         });
     }
@@ -1160,7 +1175,7 @@
             const startResponse = await fetch('/upload/start', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({upload_id: uploadId, ...options})
+                body: JSON.stringify({upload_id: uploadId, sermon_date: recordingDates.get(file) || '', ...options})
             });
 
             if (!startResponse.ok) {
@@ -1222,6 +1237,7 @@
         const formData = new FormData();
         formData.append('transcript', file);
         formData.append('cleanup', options.cleanup);
+        formData.append('sermon_date', recordingDates.get(file) || '');
         const xhr = new XMLHttpRequest();
         const endpoint = '/upload-transcript';
 
@@ -1525,6 +1541,7 @@
     }
 
     function jobActionsMarkup(job, idPrefix) {
+        if (job.local_files_unavailable) return '';
         if (job.status === 'completed') {
             const downloadUrl = `/download/${encodeURIComponent(job.job_id)}/all`;
             return `<a class="st-download-btn" href="${downloadUrl}" download>Download all</a>` + jobActionsDropdown(job, idPrefix, `
@@ -1576,7 +1593,7 @@
             <td class="st-job-selection"></td>
             <td class="st-job-filename"></td>
             <td>
-                <span class="st-pill status-${job.status}">${statusLabel(job.status)}</span>
+                <span class="st-pill status-${job.status}">${storageAvailable && job.status === 'completed' ? 'Processing complete' : statusLabel(job.status)}</span>
                 ${progressMarkup(job, '160px')}
             </td>
             <td class="st-job-size">${jobSizeLabel(job)}</td>
@@ -1601,7 +1618,7 @@
                 <div class="st-job-selection"></div>
             </div>
             <div class="st-job-card-status">
-                <span class="st-pill status-${job.status}">${statusLabel(job.status)}</span>
+                <span class="st-pill status-${job.status}">${storageAvailable && job.status === 'completed' ? 'Processing complete' : statusLabel(job.status)}</span>
                 ${progressMarkup(job, '100%')}
             </div>
             <div class="st-job-card-actions st-job-actions">${jobActionsMarkup(job, 'card-actions')}</div>
@@ -1614,7 +1631,30 @@
         element.querySelector('.st-job-filename').textContent = job.filename || '';
         const message = element.querySelector('.st-job-message');
         if (message) message.textContent = job.message || '';
-        if (job.status === 'completed') {
+        if (storageAvailable) {
+            const processingLabels = {audio_conversion: 'Audio', transcription: 'Transcription',
+                transcript_processing: 'Cleanup', summary: 'Summary', validation: 'Output verification'};
+            const stages = Object.entries(job.processing_stages || {}).map(([stage, status]) =>
+                processingLabels[stage] + ' ' + status
+            );
+            const providerLabels = {drive: 'Google Drive', r2: 'R2'};
+            for (const [provider, result] of Object.entries(job.distribution || {})) {
+                stages.push(providerLabels[provider] + ' ' + result.status.replaceAll('_', ' '));
+                if (result.manifest && result.manifest !== 'disabled') stages.push('Manifest ' + result.manifest);
+            }
+            if (job.local_files_unavailable) stages.push('Local files expired');
+            if (stages.length) {
+                const detail = document.createElement('div');
+                detail.className = 'st-job-card-meta';
+                detail.textContent = stages.join(' · ');
+                element.querySelector('.st-pill').after(detail);
+            }
+            const link = document.createElement('a');
+            link.textContent = 'Distribution';
+            link.href = '/storage/jobs/' + encodeURIComponent(job.job_id);
+            element.querySelector('.st-job-actions').append(link);
+        }
+        if (job.status === 'completed' && !job.local_files_unavailable) {
             const checkbox = document.createElement('input');
             checkbox.type = 'checkbox';
             checkbox.dataset.selectJob = job.job_id;

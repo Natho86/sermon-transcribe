@@ -11,6 +11,8 @@ RUN apt-get update \
 
 WORKDIR /app
 
+COPY requirements-storage.txt /app/requirements-storage.txt
+
 RUN python3 -m pip install --no-cache-dir --upgrade pip \
   && python3 -m pip install --no-cache-dir \
     faster-whisper \
@@ -20,13 +22,14 @@ RUN python3 -m pip install --no-cache-dir --upgrade pip \
     python-socketio \
     eventlet \
     flask-login \
-    werkzeug
+    werkzeug \
+    -r /app/requirements-storage.txt
 
 COPY src /app/src
 ENV PYTHONPATH=/app/src
 
 # Create directories for uploads and outputs
-RUN mkdir -p /app/uploads /app/output /app/model_cache
+RUN mkdir -p /app/uploads /app/output /app/model_cache /app/config
 
 # Verify templates are present (will fail build if missing)
 RUN test -f /app/src/sermon_transcribe/templates/index.html && \

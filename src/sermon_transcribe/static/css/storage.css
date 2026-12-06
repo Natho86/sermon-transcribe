@@ -1,0 +1,11 @@
+.st-storage .st-card { margin: 1rem 0; padding: 1.25rem; }
+.st-storage h2 { margin: 0 0 .75rem; font-size: 1.15rem; }
+.st-storage p { line-height: 1.5; }
+.st-storage label .st-input, .st-storage label .st-select { display: block; margin-top: .25rem; }
+.st-storage-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr)); gap: 1rem; margin: 1rem 0; }
+.st-storage-actions { display: flex; flex-wrap: wrap; gap: .5rem; margin: .75rem 0; }
+.st-storage-table { overflow-x: auto; margin: 1rem 0; }
+.st-storage table { border-collapse: collapse; width: 100%; text-align: left; }
+.st-storage th, .st-storage td { border-bottom: 1px solid var(--border); padding: .5rem; vertical-align: top; overflow-wrap: anywhere; }
+.st-storage dl { display: grid; grid-template-columns: auto 1fr; gap: .25rem 1rem; }
+.st-storage dd { margin: 0; }

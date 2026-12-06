@@ -5,8 +5,10 @@ import shutil
 import subprocess
 import threading
 import time
+from collections import Counter
 from dataclasses import replace
 from datetime import datetime
+from functools import wraps
 from pathlib import Path
 from tempfile import TemporaryDirectory, TemporaryFile
 from typing import Dict, Optional
@@ -30,6 +32,12 @@ from sermon_transcribe.cleanup import (
     DEFAULT_OPENROUTER_MODEL,
     DEFAULT_OPENAI_MODEL,
 )
+from sermon_transcribe.distribution import managed_directory
+from sermon_transcribe.distribution_web import (
+    DistributionWorker, active_distribution, local_files_unavailable, register_storage,
+)
+from sermon_transcribe.job_store import JobStore
+from sermon_transcribe.storage_config import component, sermon_date
 from sermon_transcribe.folder_jobs import FolderJob, file_version, resolve_folder, scan_folder
 from sermon_transcribe.io_utils import ensure_dir
 from sermon_transcribe.settings import (
@@ -54,7 +62,7 @@ app.config["UPLOAD_FOLDER"] = Path("/app/uploads").resolve()
 app.config["OUTPUT_FOLDER"] = Path("/app/output").resolve()
 app.config["MODEL_CACHE"] = Path("/app/model_cache").resolve()
 app.config["SERMON_FOLDER_ROOT"] = os.environ.get("SERMON_FOLDER_ROOT")
-app.config["SESSION_COOKIE_SECURE"] = False  # Set to True in production with HTTPS
+app.config["SESSION_COOKIE_SECURE"] = os.environ.get("SESSION_COOKIE_SECURE", "").lower() == "true"
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 app.config["PERMANENT_SESSION_LIFETIME"] = 3600  # 1 hour session timeout
@@ -110,15 +118,54 @@ def is_safe_url(target):
 
 socketio = SocketIO(
     app,
-    cors_allowed_origins="*",
     max_http_buffer_size=4 * 1024 * 1024 * 1024,  # 4GB max for uploads
     async_mode='threading'  # Use threading instead of eventlet
 )
 
 # Global state for jobs
 jobs: Dict[str, dict] = {}
-jobs_lock = threading.Lock()
+jobs_lock = threading.RLock()
+distribution_worker: Optional[DistributionWorker] = None
+register_storage(app, lambda: distribution_worker, lambda: bool(users))
+
+
+def persist_job(job):
+    if distribution_worker:
+        distribution_worker.save_job(job)
+
+
+def public_job(job):
+    public = {key: value for key, value in job.items()
+              if not key.endswith("_path") and key not in {"distribution", "distribution_history"}}
+    public["local_files_unavailable"] = local_files_unavailable(job)
+    if users:
+        public["distribution"] = {
+            name: {key: value for key, value in stage.items() if key in {"status", "manifest"}}
+            for name, stage in job.get("distribution", {}).items()
+        }
+    return public
+
+
+def processing_stage(job_id, **stages):
+    with jobs_lock:
+        job = jobs[job_id]
+        job.setdefault("processing_stages", {}).update(stages)
+        job["updated_at"] = datetime.utcnow().isoformat()
+        persist_job(job)
+
+
+def guard_local_edits(function):
+    @wraps(function)
+    def guarded(job_id):
+        with jobs_lock:
+            job = jobs.get(job_id)
+            if job and (active_distribution(job) or local_files_unavailable(job) or zip_readers[job_id]):
+                return jsonify({"error": "Wait for distribution and check that local files are available."}), 409
+            return function(job_id)
+    return guarded
+
 MAX_BULK_DOWNLOAD_JOBS = 10
+zip_readers = Counter()
 
 # Cancelled jobs tracking
 cancelled_jobs = set()
@@ -185,6 +232,16 @@ def emit_progress(job_id: str, status: str, progress: int, message: str, data: O
             jobs[job_id]["updated_at"] = datetime.utcnow().isoformat()
             if data:
                 jobs[job_id].update(data)
+            job = jobs[job_id]
+            if status in {"failed", "cancelled"}:
+                for name, phase in job.get("processing_stages", {}).items():
+                    if phase == "running":
+                        job["processing_stages"][name] = status
+            if status == "completed" and distribution_worker:
+                if job.get("summary_pending"):
+                    job["distribution_blocked"] = "Complete summary generation before distributing."
+                distribution_worker.completed(job)
+            persist_job(job)
 
     if folder_job:
         return
@@ -374,6 +431,9 @@ def process_transcription(job_id: str, audio_path: Path, output_dir: Path, do_cl
                 emit_progress(job_id, "cancelled", 0, "Job cancelled by user")
                 return
 
+            with jobs_lock:
+                jobs[job_id].update(original_path=str(audio_path.absolute()), convert_m4a=convert_m4a, convert_flac=convert_flac)
+            processing_stage(job_id, transcription="running")
             emit_progress(job_id, "processing", 10, "Starting transcription...")
             emit_progress(job_id, "processing", 15, "Transcribing audio... (this may take several minutes)")
 
@@ -396,13 +456,21 @@ def process_transcription(job_id: str, audio_path: Path, output_dir: Path, do_cl
                 emit_progress(job_id, "cancelled", 0, "Job cancelled by user")
                 return
 
+            processing_stage(job_id, transcription="completed")
+            if distribution_worker and distribution_worker.authenticated and not strip_disclaimer(
+                    result.text_path.read_text(encoding="utf-8")):
+                with jobs_lock:
+                    jobs[job_id]["distribution_blocked"] = "The transcript is empty. Review the recording and reprocess."
             emit_progress(job_id, "processing", 50, "Transcription complete")
 
             # A new transcription replaces any unfinished summary checkpoint.
             (output_dir / SUMMARY_CHECKPOINT).unlink(missing_ok=True)
             with jobs_lock:
                 jobs[job_id]["summary_pending"] = False
+                jobs[job_id]["raw_text_path"] = str(result.text_path.absolute())
                 jobs[job_id]["text_path"] = str(result.text_path.absolute())
+                if jobs[job_id].get("summary_path"):
+                    jobs[job_id]["summary_stale"] = True
                 jobs[job_id]["json_path"] = str(result.json_path.absolute())
 
             # Perform audio conversion if requested
@@ -412,11 +480,17 @@ def process_transcription(job_id: str, audio_path: Path, output_dir: Path, do_cl
                 if is_job_cancelled(job_id):
                     emit_progress(job_id, "cancelled", 0, "Job cancelled by user")
                     return
+                processing_stage(job_id, audio_conversion="running")
                 conversion_results = convert_audio(job_id, audio_path, output_dir, convert_m4a, convert_flac)
 
-            # Add conversion results to job
+            missing_conversion = any(requested and f"{kind}_path" not in conversion_results
+                                     for kind, requested in (("m4a", convert_m4a), ("flac", convert_flac)))
             with jobs_lock:
-                jobs[job_id].update(conversion_results)
+                jobs[job_id].update(conversion_results, conversion_failed=missing_conversion)
+                if missing_conversion:
+                    jobs[job_id]["distribution_blocked"] = "A requested audio conversion failed. Regenerate the complete outputs."
+            processing_stage(job_id, audio_conversion="failed" if missing_conversion else
+                             "completed" if convert_m4a or convert_flac else "skipped")
 
             if do_cleanup:
                 # Check for cancellation before cleanup
@@ -425,6 +499,8 @@ def process_transcription(job_id: str, audio_path: Path, output_dir: Path, do_cl
                     return
                 cleaned_path = output_dir / f"{result.audio_path.stem}.txt"
                 cleanup_transcript(job_id, result.text_path, cleaned_path, provider_info=provider_info)
+            else:
+                processing_stage(job_id, transcript_processing="skipped", summary="skipped", validation="skipped")
 
             # Check for cancellation before completing
             if is_job_cancelled(job_id):
@@ -459,16 +535,23 @@ def cleanup_transcript(
     """Clean up transcript with an LLM and generate summary."""
     provider_info = provider_info or get_active_provider()
     if not provider_info:
+        with jobs_lock:
+            jobs[job_id]["distribution_blocked"] = "Cleanup was requested. Enable an AI provider and reprocess."
+        processing_stage(job_id, transcript_processing="skipped", summary="skipped", validation="skipped")
         emit_progress(job_id, "processing", 60, "Skipping cleanup (no API key)")
         return
 
     raw_text = strip_disclaimer(text_path.read_text(encoding="utf-8"))
     if not raw_text:
+        with jobs_lock:
+            jobs[job_id]["distribution_blocked"] = "The transcript is empty. Review the recording and reprocess."
+        processing_stage(job_id, transcript_processing="skipped", summary="skipped", validation="skipped")
         emit_progress(job_id, "processing", 90, "Skipping cleanup (empty transcript)")
         return
 
     client = job_ai_client(job_id, provider_info)
     with client.report():
+        processing_stage(job_id, transcript_processing="running")
         cleaned = clean_transcript(
             raw_text, client, progress=lambda index, count: emit_progress(
                 job_id, "processing", 65 + (index * 10 // count), f"Cleaning chunk {index}/{count}",
@@ -477,6 +560,7 @@ def cleanup_transcript(
         if is_job_cancelled(job_id):
             return
         write_text(cleaned_path, apply_disclaimer(cleaned))
+        processing_stage(job_id, transcript_processing="completed")
         finish_job_summary(job_id, cleaned_path, client, cleaned, source_kind="cleaned")
 
 
@@ -505,7 +589,8 @@ def finish_job_summary(job_id: str, text_path: Path, client: AIClient, transcrip
             text_path=str(text_path.absolute()), text_url=f"/download/{job_id}/text", summary_pending=True,
         )
 
-    emit_progress(job_id, "processing", 80, "Generating summary...")
+    processing_stage(job_id, summary="running", validation="running")
+    emit_progress(job_id, "processing", 80, "Generating and verifying summary...")
     summary = summarize_transcript(
         transcript, client, progress=lambda index, count: emit_progress(
             job_id, "processing", 80 + (index * 5 // count), f"Summary chunk {index}/{count}",
@@ -517,10 +602,12 @@ def finish_job_summary(job_id: str, text_path: Path, client: AIClient, transcrip
     summary_path = text_path.with_name(f"{text_path.stem}_summary.txt")
     write_text(summary_path, summary + "\n")
     checkpoint.unlink(missing_ok=True)
+    processing_stage(job_id, summary="completed", validation="completed")
     emit_progress(job_id, "processing", 90, "Summary complete", {
         "summary_path": str(summary_path.absolute()),
         "summary_url": f"/download/{job_id}/summary",
         "summary_pending": False,
+        "summary_stale": False,
     })
 
 
@@ -608,6 +695,7 @@ def index():
     response = app.make_response(render_template(
         "index.html", folder_processing_enabled=bool(app.config["SERMON_FOLDER_ROOT"]),
         max_bulk_download_jobs=MAX_BULK_DOWNLOAD_JOBS,
+        storage_available=bool(users),
     ))
     # Prevent browser caching to ensure users always get latest version
     response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate, max-age=0"
@@ -812,6 +900,8 @@ def review(job_id: str):
 
     if not job:
         return "Job not found", 404
+    if local_files_unavailable(job):
+        return "Local files have expired.", 410
 
     if job.get("status") != "completed":
         return "Job not completed yet", 400
@@ -862,6 +952,7 @@ def get_transcript(job_id: str):
 
 @app.route("/api/transcript/<job_id>", methods=["POST"])
 @login_required
+@guard_local_edits
 def save_transcript(job_id: str):
     """Save edited transcript."""
     with jobs_lock:
@@ -886,6 +977,10 @@ def save_transcript(job_id: str):
 
     # Save new content
     text_path.write_text(data["content"], encoding="utf-8")
+    job["local_content_modified"] = True
+    if job.get("summary_path"):
+        job["distribution_blocked"] = "The transcript was edited. Reprocess it before distributing."
+    persist_job(job)
 
     return jsonify({
         "success": True,
@@ -896,6 +991,7 @@ def save_transcript(job_id: str):
 
 @app.route("/api/transcript/<job_id>/reload", methods=["POST"])
 @login_required
+@guard_local_edits
 def reload_transcript(job_id: str):
     """Reload transcript from backup."""
     with jobs_lock:
@@ -913,6 +1009,10 @@ def reload_transcript(job_id: str):
     # Restore from backup
     import shutil
     shutil.copy2(backup_path, text_path)
+    job["local_content_modified"] = True
+    if job.get("summary_path"):
+        job["distribution_blocked"] = "The transcript was restored. Reprocess it before distributing."
+    persist_job(job)
 
     content = text_path.read_text(encoding="utf-8")
     return jsonify({
@@ -955,6 +1055,7 @@ def stream_audio(job_id: str):
 
 @app.route("/api/audio/<job_id>/trim", methods=["POST"])
 @login_required
+@guard_local_edits
 def trim_audio(job_id: str):
     """Trim audio file and optionally re-transcribe."""
     with jobs_lock:
@@ -1019,6 +1120,10 @@ def trim_audio(job_id: str):
 
         # Replace original with trimmed version
         shutil.move(str(temp_output), str(audio_path))
+
+        job["distribution_blocked"] = "The recording was trimmed. Upload a new source to distribute updated audio."
+        job["audio_trimmed"] = True
+        persist_job(job)
 
         # Update segments timestamps by subtracting start_time
         if job.get("json_path"):
@@ -1102,6 +1207,10 @@ chunked_uploads_lock = threading.Lock()
 CHUNKED_UPLOAD_TIMEOUT = 30 * 60  # 30 minutes in seconds
 
 
+def upload_part_path(audio_path, index):
+    return audio_path.with_name(f".upload-part-{index}")
+
+
 def cleanup_stale_uploads():
     """Background task to clean up abandoned chunked uploads."""
     while True:
@@ -1119,17 +1228,14 @@ def cleanup_stale_uploads():
                     # 1. Older than timeout AND not complete
                     # 2. Not currently being assembled
                     if age_seconds > CHUNKED_UPLOAD_TIMEOUT:
-                        chunks_received = len(upload_info["received_chunks"])
-                        total_chunks = upload_info["total_chunks"]
-
-                        if chunks_received < total_chunks and not upload_info.get("assembling"):
+                        if not upload_info.get("ready") and not upload_info.get("assembling"):
                             stale_uploads.append(upload_id)
 
             # Clean up stale uploads outside the lock
             for upload_id in stale_uploads:
                 with chunked_uploads_lock:
                     upload_info = chunked_uploads.get(upload_id)
-                    if not upload_info:
+                    if not upload_info or upload_info.get("assembling") or upload_info.get("ready"):
                         continue
 
                     print(f"Cleaning up stale upload: {upload_id} (age: {age_seconds/60:.1f} min, chunks: {len(upload_info['received_chunks'])}/{upload_info['total_chunks']})", flush=True)
@@ -1137,7 +1243,7 @@ def cleanup_stale_uploads():
                     # Delete partial chunk files
                     try:
                         for i in range(upload_info["total_chunks"]):
-                            chunk_path = upload_info["audio_path"].with_suffix(f".part{i}")
+                            chunk_path = upload_part_path(upload_info["audio_path"], i)
                             if chunk_path.exists():
                                 chunk_path.unlink()
                     except Exception as e:
@@ -1161,7 +1267,8 @@ def upload_chunk():
     upload_id = request.form.get("upload_id")
 
     # Validate upload_id format (should be alphanumeric with underscores)
-    if not upload_id or not upload_id.replace("_", "").isalnum():
+    if (not upload_id or len(upload_id) > 100 or not upload_id.isascii()
+            or not upload_id.replace("_", "").isalnum()):
         return jsonify({"error": "Invalid upload_id"}), 400
 
     # Parse and validate chunk parameters
@@ -1178,12 +1285,21 @@ def upload_chunk():
     if chunk_index >= total_chunks:
         return jsonify({"error": "Chunk index exceeds total chunks"}), 400
 
-    # Prevent DoS with excessive chunks (limit to 10,000 chunks = ~20GB file at 2MB/chunk)
+    # Bound request bookkeeping even for clients sending very small chunks.
     if total_chunks > 10000:
         return jsonify({"error": "File too large (too many chunks)"}), 400
 
-    # Sanitize filename to prevent path traversal attacks
+    chunk.stream.seek(0, os.SEEK_END)
+    chunk_size = chunk.stream.tell()
+    chunk.stream.seek(0)
+    if not chunk_size:
+        return jsonify({"error": "Upload chunks cannot be empty"}), 400
     raw_filename = request.form.get("filename", "audio.wav")
+    try:
+        component(raw_filename)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    # Keep the existing filename normalisation for valid uploads.
     filename = secure_filename(raw_filename)
 
     if not filename:
@@ -1194,38 +1310,44 @@ def upload_chunk():
     with chunked_uploads_lock:
         if upload_id not in chunked_uploads:
             upload_path = app.config["UPLOAD_FOLDER"] / upload_id
-            ensure_dir(upload_path)
+            output_path = app.config["OUTPUT_FOLDER"] / upload_id
+            with jobs_lock:
+                if upload_id in jobs or output_path.exists() or output_path.is_symlink():
+                    return jsonify({"error": "Upload ID is already in use"}), 409
+            try:
+                upload_path.mkdir(parents=True, exist_ok=False)
+            except FileExistsError:
+                return jsonify({"error": "Upload ID is already in use"}), 409
             audio_path = upload_path / filename
 
             chunked_uploads[upload_id] = {
                 "filename": filename,
+                "original_filename": raw_filename,
                 "audio_path": audio_path,
                 "total_chunks": total_chunks,
                 "received_chunks": set(),
+                "received_bytes": 0,
                 "created_at": datetime.utcnow(),
                 "assembling": False,  # Prevent race condition
             }
 
         upload_info = chunked_uploads[upload_id]
 
-        # Validate chunk isn't already received (prevent duplicate uploads)
-        if chunk_index in upload_info["received_chunks"]:
-            chunks_received = len(upload_info["received_chunks"])
-            return jsonify({
-                "status": "duplicate",
-                "upload_id": upload_id,
-                "chunks_received": chunks_received,
-                "total_chunks": total_chunks,
-                "message": f"Chunk {chunk_index + 1} already received"
-            })
+        if upload_info["filename"] != filename or upload_info["total_chunks"] != total_chunks:
+            return jsonify({"error": "Upload metadata changed"}), 409
 
-        # Save chunk to temporary file
-        chunk_path = upload_info["audio_path"].with_suffix(f".part{chunk_index}")
-        try:
-            chunk.save(str(chunk_path))
+        already_received = chunk_index in upload_info["received_chunks"]
+        if not already_received:
+            if upload_info["received_bytes"] + chunk_size > app.config["MAX_CONTENT_LENGTH"]:
+                return jsonify({"error": "The assembled recording would exceed the upload limit"}), 413
+            try:
+                chunk.save(str(upload_part_path(upload_info["audio_path"], chunk_index)))
+            except OSError:
+                return jsonify({"error": "Could not save the upload chunk. Check local disk space."}), 500
             upload_info["received_chunks"].add(chunk_index)
-        except Exception as e:
-            return jsonify({"error": f"Failed to save chunk: {str(e)}"}), 500
+            upload_info["received_bytes"] += chunk_size
+        elif upload_info.get("ready"):
+            return jsonify({"status": "complete", "upload_id": upload_id}), 200
 
         chunks_received = len(upload_info["received_chunks"])
 
@@ -1254,52 +1376,34 @@ def upload_chunk():
                 "message": f"Chunk {chunk_index + 1}/{total_chunks} received"
             })
 
-    # Perform assembly outside the lock (slow I/O operation)
-    # Only reaches here if chunks_received == total_chunks
+    # Keep the chunks until the complete recording has been published.
     try:
-        with open(audio_path, "wb") as output_file:
-            for i in range(assembly_total_chunks):
-                chunk_path = audio_path.with_suffix(f".part{i}")
-                if not chunk_path.exists():
-                    raise FileNotFoundError(f"Chunk {i} missing during assembly")
-
-                # Stream copy to avoid loading entire chunk into memory
-                with open(chunk_path, "rb") as chunk_file:
-                    shutil.copyfileobj(chunk_file, output_file, length=1024*1024)  # 1MB buffer
-
-                # Delete chunk file after appending
-                chunk_path.unlink()
-
-        return jsonify({
-            "status": "complete",
-            "upload_id": upload_id,
-            "chunks_received": chunks_received,
-            "total_chunks": assembly_total_chunks,
-            "message": "All chunks received, file assembled"
-        })
-
-    except Exception as e:
-        # Clean up partial files
-        try:
-            if audio_path.exists():
-                audio_path.unlink()
-        except:
-            pass
-
-        for i in range(assembly_total_chunks):
-            chunk_path = audio_path.with_suffix(f".part{i}")
-            try:
-                if chunk_path.exists():
-                    chunk_path.unlink()
-            except:
-                pass
-
-        # Mark as not assembling so client can retry
+        with TemporaryDirectory(dir=audio_path.parent, prefix=".assembling-") as work:
+            staged = Path(work) / "audio"
+            with staged.open("wb") as assembled:
+                for index in range(assembly_total_chunks):
+                    with upload_part_path(audio_path, index).open("rb") as part:
+                        shutil.copyfileobj(part, assembled, length=1024 * 1024)
+            staged.replace(audio_path)
+    except OSError:
         with chunked_uploads_lock:
-            if upload_id in chunked_uploads:
-                chunked_uploads[upload_id]["assembling"] = False
+            upload_info["assembling"] = False
+        return jsonify({"error": "Could not assemble the recording. Check local disk space and retry."}), 500
 
-        return jsonify({"error": f"Failed to assemble file: {str(e)}"}), 500
+    for index in range(assembly_total_chunks):
+        try:
+            upload_part_path(audio_path, index).unlink(missing_ok=True)
+        except OSError:
+            app.logger.warning("Could not remove a processed upload chunk")
+    with chunked_uploads_lock:
+        upload_info["ready"] = True
+    return jsonify({
+        "status": "complete",
+        "upload_id": upload_id,
+        "chunks_received": chunks_received,
+        "total_chunks": total_chunks,
+        "message": "All chunks received, file assembled",
+    })
 
 
 @app.route("/upload/start", methods=["POST"])
@@ -1307,19 +1411,30 @@ def upload_chunk():
 def start_transcription():
     """Start transcription after chunked upload completes."""
     data = request.get_json()
+    if not isinstance(data, dict):
+        return jsonify({"error": "Invalid processing options"}), 400
     upload_id = data.get("upload_id")
 
     if not upload_id:
         return jsonify({"error": "No upload_id provided"}), 400
 
     with chunked_uploads_lock:
+        if not isinstance(upload_id, str):
+            return jsonify({"error": "Invalid upload ID"}), 400
         upload_info = chunked_uploads.get(upload_id)
-
-    if not upload_info:
-        return jsonify({"error": "Upload not found"}), 404
-
-    if len(upload_info["received_chunks"]) != upload_info["total_chunks"]:
-        return jsonify({"error": "Upload incomplete"}), 400
+        if not upload_info:
+            return jsonify({"error": "Upload not found"}), 404
+        if not upload_info.get("ready"):
+            return jsonify({"error": "Upload incomplete"}), 400
+        try:
+            recorded = validated_recording_date(data.get("sermon_date", ""), upload_info["original_filename"])
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        if any(type(data.get(key, False)) is not bool for key in ("cleanup", "convert_m4a", "convert_flac")):
+            return jsonify({"error": "Invalid processing options"}), 400
+        if not isinstance(data.get("language", ""), str):
+            return jsonify({"error": "Invalid transcription language"}), 400
+        del chunked_uploads[upload_id]
 
     # Get transcription options
     do_cleanup = data.get("cleanup", False)
@@ -1345,6 +1460,9 @@ def start_transcription():
         jobs[job_id] = {
             "job_id": job_id,
             "filename": filename,
+            "original_filename": upload_info["original_filename"],
+            "sermon_date": recorded,
+            "original_path": str(audio_path),
             "size_bytes": audio_path.stat().st_size,
             "status": "queued",
             "progress": 0,
@@ -1352,8 +1470,12 @@ def start_transcription():
             "created_at": created_at,
             "updated_at": datetime.utcnow().isoformat(),
             "cleanup": do_cleanup,
+            "convert_m4a": convert_m4a,
+            "convert_flac": convert_flac,
             "language": language or config.language,
         }
+
+        persist_job(jobs[job_id])
 
     # Start background processing
     thread = threading.Thread(
@@ -1363,11 +1485,13 @@ def start_transcription():
     )
     thread.start()
 
-    # Clean up chunked upload tracking
-    with chunked_uploads_lock:
-        del chunked_uploads[upload_id]
-
     return jsonify({"job_id": job_id, "status": "queued", "created_at": created_at})
+
+
+def validated_recording_date(value, filename):
+    if not isinstance(value, str):
+        raise ValueError("Enter a valid sermon recording date.")
+    return sermon_date(value, filename)
 
 
 @app.route("/upload", methods=["POST"])
@@ -1380,6 +1504,11 @@ def upload():
     file = request.files["audio"]
     if file.filename == "":
         return jsonify({"error": "No file selected"}), 400
+    try:
+        component(file.filename)
+        recorded = validated_recording_date(request.form.get("sermon_date", ""), file.filename)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
 
     do_cleanup = request.form.get("cleanup", "false").lower() == "true"
     convert_m4a = request.form.get("convert_m4a", "false").lower() == "true"
@@ -1415,6 +1544,9 @@ def upload():
         jobs[job_id] = {
             "job_id": job_id,
             "filename": audio_filename,
+            "original_filename": file.filename,
+            "sermon_date": recorded,
+            "original_path": str(audio_path),
             "size_bytes": audio_path.stat().st_size,
             "status": "queued",
             "progress": 0,
@@ -1422,8 +1554,12 @@ def upload():
             "created_at": datetime.utcnow().isoformat(),
             "updated_at": datetime.utcnow().isoformat(),
             "cleanup": do_cleanup,
+            "convert_m4a": convert_m4a,
+            "convert_flac": convert_flac,
             "language": language or config.language,  # Store language used
         }
+
+        persist_job(jobs[job_id])
 
     # Start background processing
     thread = threading.Thread(
@@ -1439,8 +1575,9 @@ def upload():
 def find_original_audio(job_id: str) -> Optional[Path]:
     upload_dir = app.config["UPLOAD_FOLDER"] / job_id
     for path in sorted(upload_dir.glob("*")):
-        if path.is_file() and not (
-            path.name.endswith((".backup", ".trimmed.wav"))
+        if path.is_file() and not path.is_symlink() and not (
+            path.name.startswith(".")
+            or path.name.endswith((".backup", ".trimmed.wav"))
             or (path.suffix.startswith(".part") and path.suffix[5:].isdigit())
         ):
             return path
@@ -1485,8 +1622,10 @@ def start_reprocessing(job_id: str, data: dict, *, legacy_retranscribe: bool = F
         job = jobs.get(job_id)
         if not job:
             return jsonify({"error": "Job not found"}), 404
-        if job["status"] in ("queued", "processing", "cancelling"):
+        if job["status"] in ("queued", "processing", "cancelling") or active_distribution(job) or zip_readers[job_id]:
             return jsonify({"error": "This job is already running"}), 409
+        if local_files_unavailable(job):
+            return jsonify({"error": "Local files have expired. Upload the source again to regenerate this sermon."}), 410
 
         do_retranscribe = legacy_retranscribe or data.get("retranscribe", False)
         do_cleanup = data.get("cleanup", job.get("cleanup", False) if legacy_retranscribe else False)
@@ -1520,9 +1659,12 @@ def start_reprocessing(job_id: str, data: dict, *, legacy_retranscribe: bool = F
 
         if do_retranscribe:
             output_dir = app.config["OUTPUT_FOLDER"] / job_id
+            rerun_conversions = job.get("processing_interrupted") or job.get("conversion_failed")
             thread = threading.Thread(
                 target=process_transcription,
-                args=(job_id, audio_path, output_dir, do_cleanup, False, False, language),
+                args=(job_id, audio_path, output_dir, do_cleanup,
+                      bool(rerun_conversions and job.get("convert_m4a")),
+                      bool(rerun_conversions and job.get("convert_flac")), language),
                 kwargs={"provider_info": provider_info},
                 daemon=True,
             )
@@ -1542,6 +1684,14 @@ def start_reprocessing(job_id: str, data: dict, *, legacy_retranscribe: bool = F
             **options,
         }
         job.update(queued, updated_at=datetime.utcnow().isoformat())
+        previous = job.pop("distribution", None)
+        if previous:
+            job["distribution_history"] = [*job.get("distribution_history", [])[-4:], previous]
+        if not job.get("audio_trimmed") and (do_retranscribe or not job.get("conversion_failed")):
+            job.pop("distribution_blocked", None)
+        job.pop("local_content_modified", None)
+        job.pop("processing_interrupted", None)
+        persist_job(job)
 
     try:
         thread.start()
@@ -1574,6 +1724,11 @@ def upload_transcript():
     file = request.files["transcript"]
     if file.filename == "":
         return jsonify({"error": "No file selected"}), 400
+    try:
+        component(file.filename)
+        recorded = validated_recording_date(request.form.get("sermon_date", ""), file.filename)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
 
     do_cleanup = request.form.get("cleanup", "false").lower() == "true"
 
@@ -1614,6 +1769,8 @@ def upload_transcript():
         jobs[job_id] = {
             "job_id": job_id,
             "filename": file.filename,
+            "sermon_date": recorded,
+            "raw_text_path": str(text_path.absolute()),
             "size_bytes": size_bytes,
             "status": status,
             "progress": 50 if provider_info else 100,
@@ -1624,6 +1781,12 @@ def upload_transcript():
             "text_path": str(text_path.absolute()),
             "text_url": f"/download/{job_id}/text",
         }
+
+        if status == "completed" and do_cleanup:
+            jobs[job_id]["distribution_blocked"] = "Cleanup was requested. Enable an AI provider and reprocess."
+        if status == "completed" and distribution_worker:
+            distribution_worker.completed(jobs[job_id])
+        persist_job(jobs[job_id])
 
     if provider_info:
         thread = threading.Thread(
@@ -1642,10 +1805,11 @@ def status(job_id: str):
         job = jobs.get(job_id)
         if job is None:
             return jsonify({"error": "Job not found"}), 404
-        job = job.copy()
+        has_transcript = bool(job.get("text_path") and Path(job["text_path"]).is_file())
+        job = public_job(job)
 
     job["has_audio"] = find_original_audio(job_id) is not None
-    job["has_transcript"] = bool(job.get("text_path") and Path(job["text_path"]).is_file())
+    job["has_transcript"] = has_transcript
     return jsonify(job)
 
 
@@ -1654,7 +1818,7 @@ def status(job_id: str):
 def list_jobs():
     """List all jobs."""
     with jobs_lock:
-        job_list = list(jobs.values())
+        job_list = [public_job(job) for job in jobs.values()]
 
     # Sort by creation time, newest first
     job_list.sort(key=lambda x: x.get("created_at", ""), reverse=True)
@@ -1730,6 +1894,8 @@ def process_folder_jobs(
             if plan.audio:
                 audio_path = app.config["UPLOAD_FOLDER"] / job_id / plan.audio.with_suffix(".wav").name
                 copy_folder_source(plan.audio, plan.versions[plan.audio], audio_path)
+                with jobs_lock:
+                    jobs[job_id]["original_path"] = str(audio_path)
 
             if plan.transcript is None:
                 assert audio_path is not None
@@ -1742,7 +1908,7 @@ def process_folder_jobs(
             text_path = output_dir / plan.transcript.with_suffix(".txt").name
             copy_folder_source(plan.transcript, plan.versions[plan.transcript], text_path)
             with jobs_lock:
-                jobs[job_id].update(text_path=str(text_path), text_url=f"/download/{job_id}/text")
+                jobs[job_id].update(raw_text_path=str(text_path), text_path=str(text_path), text_url=f"/download/{job_id}/text")
 
             with processing_semaphore:
                 if is_job_cancelled(job_id):
@@ -1839,6 +2005,8 @@ def queue_folder_jobs():
                 "folder_job": True,
                 "folder_key": plan.key,
                 "filename": plan.key,
+                "convert_m4a": action == "full",
+                "convert_flac": action == "full",
                 "size_bytes": plan.versions[plan.audio or plan.transcript][2],
                 "status": "queued",
                 "progress": 0,
@@ -1849,6 +2017,7 @@ def queue_folder_jobs():
                 "language": config.language,
             }
             jobs[job_id] = job
+            persist_job(job)
             queued.append(job.copy())
             batch.append((job_id, plan))
 
@@ -1861,6 +2030,8 @@ def queue_folder_jobs():
         with jobs_lock:
             for job_id, _ in batch:
                 jobs.pop(job_id, None)
+                if distribution_worker:
+                    distribution_worker.store.delete("job", job_id)
         return jsonify({"error": "Could not start the folder jobs"}), 503
     return jsonify({"jobs": queued}), 202
 
@@ -1914,18 +2085,32 @@ def download_selected():
             job = jobs.get(job_id)
             if job is None:
                 return jsonify({"error": "A selected job no longer exists."}), 404
+            if local_files_unavailable(job):
+                return jsonify({"error": "A selected sermon's local files have expired."}), 410
             if job["status"] != "completed":
                 return jsonify({"error": "Select completed jobs to download."}), 409
             selected.append(job.copy())
 
-    entries = []
-    for index, job in enumerate(selected, 1):
-        paths = job_output_paths(job)
-        if not paths:
-            return jsonify({"error": "A selected job no longer has files to download."}), 404
-        folder = secure_filename(job_download_name(job)) or "transcription"
-        entries.extend((path, f"{index:02d}-{folder}/{path.name}") for path in paths)
-    return download_zip(entries, "selected-sermons.zip")
+        entries = []
+        for index, job in enumerate(selected, 1):
+            paths = job_output_paths(job)
+            if not paths:
+                return jsonify({"error": "A selected job no longer has files to download."}), 404
+            folder = secure_filename(job_download_name(job)) or "transcription"
+            entries.extend((path, f"{index:02d}-{folder}/{path.name}") for path in paths)
+        zip_readers.update(job_ids)
+    return build_reserved_zip(job_ids, entries, "selected-sermons.zip")
+
+
+def build_reserved_zip(job_ids, entries, filename):
+    try:
+        return download_zip(entries, filename)
+    finally:
+        with jobs_lock:
+            zip_readers.subtract(job_ids)
+            for job_id in job_ids:
+                if not zip_readers[job_id]:
+                    del zip_readers[job_id]
 
 
 @app.route("/download/<job_id>/<file_type>")
@@ -1934,27 +2119,22 @@ def download(job_id: str, file_type: str):
     """Download transcription results."""
     with jobs_lock:
         job = jobs.get(job_id)
-
-    if not job:
-        return jsonify({"error": "Job not found"}), 404
-
-    if file_type == "text" and "text_path" in job:
-        return send_file(job["text_path"], as_attachment=True)
-    elif file_type == "json" and "json_path" in job:
-        return send_file(job["json_path"], as_attachment=True)
-    elif file_type == "summary" and "summary_path" in job:
-        return send_file(job["summary_path"], as_attachment=True)
-    elif file_type == "m4a" and "m4a_path" in job:
-        return send_file(job["m4a_path"], as_attachment=True, mimetype="audio/mp4")
-    elif file_type == "flac" and "flac_path" in job:
-        return send_file(job["flac_path"], as_attachment=True, mimetype="audio/flac")
-    elif file_type == "all":
+        if not job:
+            return jsonify({"error": "Job not found"}), 404
+        if local_files_unavailable(job):
+            return jsonify({"error": "Local files have expired. Upload the source again to regenerate them."}), 410
+        if file_type != "all":
+            field = {"text": "text_path", "json": "json_path", "summary": "summary_path",
+                     "m4a": "m4a_path", "flac": "flac_path"}.get(file_type)
+            if not field or not job.get(field) or not Path(job[field]).is_file():
+                return jsonify({"error": "File not found"}), 404
+            mimetype = {"m4a": "audio/mp4", "flac": "audio/flac"}.get(file_type)
+            return send_file(job[field], as_attachment=True, mimetype=mimetype)
         paths = job_output_paths(job)
         if not paths:
-            return jsonify({"error": "No files to download."}), 404
-        return download_zip([(path, path.name) for path in paths], f"{job_download_name(job)}_complete.zip")
-    else:
-        return jsonify({"error": "File not found"}), 404
+            return jsonify({"error": "No files available to download."}), 404
+        zip_readers.update([job_id])
+    return build_reserved_zip([job_id], [(path, path.name) for path in paths], f"{job_download_name(job)}_complete.zip")
 
 
 @app.route("/api/log-error", methods=["POST"])
@@ -2009,20 +2189,22 @@ def delete_job(job_id: str):
         job = jobs.get(job_id)
         if not job:
             return jsonify({"error": "Job not found"}), 404
-        if job["status"] not in finished:
+        if job["status"] not in finished or active_distribution(job) or zip_readers[job_id]:
             return jsonify({"error": "Wait for this job to finish"}), 409
         if delete_files and job["status"] != "completed":
             return jsonify({"error": "Choose a completed job to delete its sermon"}), 409
 
         try:
             for setting in ("OUTPUT_FOLDER", "UPLOAD_FOLDER"):
-                directory = app.config[setting] / job_id
+                directory = managed_directory(app.config[setting], job_id)
                 if directory.exists() or directory.is_symlink():
                     shutil.rmtree(directory)
-        except OSError:
+        except (OSError, ValueError):
             app.logger.exception("Could not delete files for job %s", job_id)
             return jsonify({"error": "Could not delete all server files. Try deleting the job again."}), 500
 
+        if distribution_worker:
+            distribution_worker.store.delete("job", job_id)
         del jobs[job_id]
         with cancelled_lock:
             cancelled_jobs.discard(job_id)
@@ -2038,14 +2220,16 @@ def load_existing_jobs():
 
     loaded_count = 0
     for job_dir in output_folder.iterdir():
-        if not job_dir.is_dir():
+        if not job_dir.is_dir() or job_dir.is_symlink():
             continue
 
         job_id = job_dir.name
+        if job_id in jobs or not job_id.replace("_", "").replace("-", "").isalnum():
+            continue
 
         # Find the original filename from any of the output files
-        txt_files = list(job_dir.glob("*.txt"))
-        json_files = list(job_dir.glob("*.json"))
+        txt_files = [path for path in job_dir.glob("*.txt") if path.is_file() and not path.is_symlink()]
+        json_files = [path for path in job_dir.glob("*.json") if path.is_file() and not path.is_symlink()]
 
         if not txt_files and not json_files:
             continue
@@ -2059,8 +2243,8 @@ def load_existing_jobs():
         # Look for audio files
         m4a_path = None
         flac_path = None
-        m4a_files = list(job_dir.glob("*.m4a"))
-        flac_files = list(job_dir.glob("*.flac"))
+        m4a_files = [path for path in job_dir.glob("*.m4a") if path.is_file() and not path.is_symlink()]
+        flac_files = [path for path in job_dir.glob("*.flac") if path.is_file() and not path.is_symlink()]
 
         if m4a_files:
             m4a_path = m4a_files[0]
@@ -2141,8 +2325,11 @@ def load_existing_jobs():
                 job_data["flac_path"] = str(flac_path.absolute())
                 job_data["flac_url"] = f"/download/{job_id}/flac"
 
+            if source and source.parent == app.config["UPLOAD_FOLDER"] / job_id:
+                job_data["original_path"] = str(source.absolute())
             with jobs_lock:
                 jobs[job_id] = job_data
+                persist_job(job_data)
 
             loaded_count += 1
 
@@ -2153,21 +2340,32 @@ def load_existing_jobs():
 @socketio.on("connect")
 def handle_connect():
     """Handle WebSocket connection."""
+    if users and not current_user.is_authenticated:
+        return False
     emit("connected", {"message": "Connected to server"})
 
 
 def main():
     """Run the Flask web app."""
+    global distribution_worker
     configure_ai_logging()
     ensure_dir(app.config["UPLOAD_FOLDER"])
     ensure_dir(app.config["OUTPUT_FOLDER"])
     ensure_dir(app.config["MODEL_CACHE"])
 
+    store = JobStore(Path(os.environ.get("CONFIG_DIR", "/app/config")))
+    store.claim_instance()
+    distribution_worker = DistributionWorker(
+        store, jobs, jobs_lock, app.config["UPLOAD_FOLDER"], app.config["OUTPUT_FOLDER"], bool(users),
+        local_readers=zip_readers,
+    )
     print("Loading existing jobs...", flush=True)
+    distribution_worker.recover()
     load_existing_jobs()
 
     print("Initializing transcription model...", flush=True)
     init_model()
+    distribution_worker.start()
 
     # Start background cleanup thread for stale chunked uploads
     print("Starting chunked upload cleanup thread...", flush=True)
@@ -2179,7 +2377,7 @@ def main():
     debug = os.environ.get("FLASK_DEBUG", "false").lower() == "true"
 
     print(f"Starting web server on {host}:{port}", flush=True)
-    socketio.run(app, host=host, port=port, debug=debug, allow_unsafe_werkzeug=True)
+    socketio.run(app, host=host, port=port, debug=debug, use_reloader=False, allow_unsafe_werkzeug=True)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,8 @@
+# Optional Google Drive credentials mount. Copy this file to docker-compose.override.yml,
+# or add it with -f docker-compose.storage.example.yml when deploying with Drive.
+services:
+  audio-transcribe-web:
+    environment:
+      SERMON_DRIVE_CREDENTIALS_FILE: /run/secrets/sermon_drive_credentials.json
+    volumes:
+      - "${SERMON_DRIVE_CREDENTIALS_HOST_FILE:-./secrets/sermon_drive_credentials.json}:/run/secrets/sermon_drive_credentials.json:ro"

@@ -10,6 +10,7 @@ services:
       - FLASK_HOST=0.0.0.0
       - FLASK_PORT=5000
       - FLASK_DEBUG=false
+      - CONFIG_DIR=/app/config
       - WHISPER_MODEL=${WHISPER_MODEL:-base}
       - WHISPER_DEVICE=${WHISPER_DEVICE:-cpu}
       - WHISPER_LANGUAGE=${WHISPER_LANGUAGE:-en}

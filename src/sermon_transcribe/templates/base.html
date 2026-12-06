@@ -19,6 +19,7 @@
         <nav class="st-nav">
             <a href="{{ url_for('index') }}" class="{{ 'active' if active_page == 'dashboard' else '' }}">Dashboard</a>
             <a href="{{ url_for('settings') }}" class="{{ 'active' if active_page == 'settings' else '' }}">Settings</a>
+            <a href="{{ url_for('storage.storage_page') }}" class="{{ 'active' if active_page == 'storage' else '' }}">Storage</a>
             <div id="connectionStatus" class="st-status-pill offline">
                 <div class="dot"></div>
                 <span>Connecting…</span>
@@ -30,6 +31,7 @@
     <div class="st-mobile-nav" id="mobileNav">
         <a href="{{ url_for('index') }}" class="{{ 'active' if active_page == 'dashboard' else '' }}">Dashboard</a>
         <a href="{{ url_for('settings') }}" class="{{ 'active' if active_page == 'settings' else '' }}">Settings</a>
+        <a href="{{ url_for('storage.storage_page') }}" class="{{ 'active' if active_page == 'storage' else '' }}">Storage</a>
         <a href="{{ url_for('logout') }}">Log out</a>
     </div>
 

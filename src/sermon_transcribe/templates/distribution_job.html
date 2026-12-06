@@ -1,0 +1,66 @@
+{% extends "base.html" %}
+{% block title %}Sermon distribution - Sermon Transcribe{% endblock %}
+{% block head %}<link rel="stylesheet" href="{{ url_for('static', filename='css/storage.css') }}">{% endblock %}
+{% block content %}
+<main class="st-page st-page-narrow st-storage" data-storage-csrf="{{ csrf }}">
+    <a href="{{ url_for('index') }}">Back to dashboard</a>
+    <h1>{{ job.filename }}</h1>
+    {% if job.local_cleanup_started %}
+    <p>Local file retention has expired and cleanup is in progress.</p>
+    {% elif job.local_files_removed %}
+    <p>Local files expired. Upload the source again to regenerate download and distribution files.</p>
+    {% elif job.status == 'completed' %}
+    <p><a href="{{ url_for('download', job_id=job.job_id, file_type='all') }}">Download ZIP</a></p>
+    {% endif %}
+    {% if job.retention_error %}<p>{{ job.retention_error }}</p>{% endif %}
+    {% if job.distribution_blocked %}<p>{{ job.distribution_blocked }}</p>{% endif %}
+    <section class="st-card">
+        <h2>Processing</h2>
+        <p>{{ job.message }}</p>
+        <dl>
+            {% for stage, label in [('audio_conversion', 'Audio conversion'), ('transcription', 'Transcription'), ('transcript_processing', 'Transcript processing'), ('summary', 'Summary generation'), ('validation', 'Output verification')] %}
+            <dt>{{ label }}</dt><dd>{{ (job.processing_stages or {}).get(stage, '—') | replace('_', ' ') | capitalize }}</dd>
+            {% endfor %}
+        </dl>
+        <label>Recording date <input class="st-input" id="recording-date" type="date" value="{{ job.sermon_date or '' }}" {{ 'disabled' if active or job.local_files_removed or job.local_cleanup_started }}></label>
+        <p id="job-storage-message" role="status"></p>
+    </section>
+    {% for name, label in providers.items() %}
+    {% set result = (job.distribution or {}).get(name, {}) %}
+    <section class="st-card">
+        <h2>{{ label }}</h2>
+        <p>{{ (result.status or ('Ready to distribute' if settings[name].enabled else 'Disabled')) | replace('_', ' ') | capitalize }}</p>
+        {% if result.total_files %}<p>{{ result.files.values() | selectattr('status', 'defined') | selectattr('status', 'in', ('uploaded', 'skipped')) | list | length }} / {{ result.total_files }} files transferred or matched</p>{% endif %}
+        {% if result.error or result.message %}<p>{{ result.error or result.message }}</p>{% endif %}
+        {% if result.manifest and result.manifest != 'disabled' %}<p>Manifest {{ result.manifest | replace('_', ' ') }}</p>{% endif %}
+        {% if result.files %}
+        <div class="st-storage-table">
+            <table>
+                <thead><tr><th>Destination path</th><th>Result</th><th>Upload verification</th><th>Attempts</th></tr></thead>
+                <tbody>
+                    {% for filename, entry in result.files.items() %}
+                    <tr>
+                        <td>{{ entry.path or filename }}{% if entry.remote_id %}<br><small>Drive ID {{ entry.remote_id }}</small>{% endif %}</td>
+                        <td>{{ (entry.status or 'pending') | replace('_', ' ') | capitalize }}{% if entry.error %}<br>{{ entry.error }}{% endif %}</td>
+                        <td>
+                            {% if entry.verified %}Verified{% elif entry.status == 'uploaded' %}Disabled{% else %}—{% endif %}
+                            {% if entry.remote_sha256 or entry.remote_md5 %}
+                            <br><small>{{ 'SHA-256' if entry.remote_sha256 else 'MD5' }} {{ entry.remote_sha256 or entry.remote_md5 }}</small>
+                            {% endif %}
+                        </td>
+                        <td>{{ entry.attempts or 0 }}</td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% endif %}
+        {% if settings[name].enabled and job.status == 'completed' and not job.local_files_removed and not job.local_cleanup_started and not job.distribution_blocked and not active and result.status not in ('completed', 'skipped') %}
+        <button class="st-btn st-btn-primary" type="button" data-distribute="{{ name }}" data-job="{{ job.job_id }}">{{ 'Retry upload' if result else 'Distribute files' }}</button>
+        {% endif %}
+    </section>
+    {% endfor %}
+    {% if active %}<p role="status" data-active-distribution>Uploading and checking files. This page refreshes while distribution is active.</p>{% endif %}
+</main>
+{% endblock %}
+{% block scripts %}<script src="{{ url_for('static', filename='js/storage.js') }}"></script>{% endblock %}
