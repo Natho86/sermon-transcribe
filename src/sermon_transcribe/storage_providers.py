@@ -35,9 +35,9 @@ class DestinationConflict(StorageError):
 def http_status(exc):
     response = getattr(exc, "response", {})
     if isinstance(response, dict):
-        return response.get("ResponseMetadata", {}).get("HTTPStatusCode") or getattr(
-            getattr(exc, "resp", None), "status", None
-        )
+        return (response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+                or getattr(getattr(exc, "resp", None), "status", None)
+                or getattr(response, "status", None))
     return None
 
 
@@ -68,7 +68,8 @@ def storage_error(exc):
     if status == 412:
         return DestinationConflict("The destination changed during the operation. Inspect it before retrying.")
     network_errors = {"ConnectTimeoutError", "ReadTimeoutError", "EndpointConnectionError",
-                      "ConnectionClosedError", "ServerNotFoundError", "TransportError", "IncompleteRead"}
+                      "ConnectionClosedError", "ServerNotFoundError", "TransportError", "IncompleteRead",
+                      "BadStatusLine", "ResponseNotReady"}
     if (status in {408, 409, 425} or status is not None and 500 <= status < 600
             or isinstance(exc, (TimeoutError, ConnectionError)) or type(exc).__name__ in network_errors):
         return StorageError("The storage provider is temporarily unavailable.", retry=True, delay=delay)
@@ -76,6 +77,8 @@ def storage_error(exc):
         return StorageError("A required local file could not be found. Check the mounted files and job artifacts.")
     if isinstance(exc, OSError):
         return StorageError("A local file or storage connection could not be read. Check mounts, disk space and TLS.")
+    if status is not None:
+        return StorageError(f"The storage provider rejected the request (HTTP {status}). Check the destination configuration.")
     return StorageError("Storage operation failed. Check the destination configuration and supported API operations.")
 
 
@@ -145,7 +148,11 @@ class GoogleDrive:
                 )
             except (OSError, ValueError):
                 raise StorageError("The mounted Google Drive service account file is missing or invalid.") from None
-            http = google_auth_httplib2.AuthorizedHttp(credentials, http=httplib2.Http(timeout=45))
+            transport = httplib2.Http(timeout=45)
+            # Drive uses 308 as an upload progress response. Passing our own transport
+            # bypasses the Drive SDK's default redirect configuration.
+            transport.redirect_codes -= {308}
+            http = google_auth_httplib2.AuthorizedHttp(credentials, http=transport)
             service = build("drive", "v3", http=http, cache_discovery=False)
         self.service = service
         self.files = service.files()
@@ -230,16 +237,18 @@ class GoogleDrive:
         return record
 
     def finish_create(self, file_id, args):
+        req = self.files.create(**args)
+        is_media = "media_body" in args
         try:
-            req = self.files.create(**args)
-            if "media_body" not in args:
+            if not is_media:
                 return req.execute()
             response = None
-            # A bounded chunk retry resumes the session. A whole-operation retry reuses the reserved ID.
+            # Retrying inside next_chunk can reuse a partially consumed body stream.
+            # Let the file-level retry start a fresh session with the same reserved ID.
             offset = -1
             stalled = 0
             while response is None:
-                status, response = req.next_chunk(num_retries=1)
+                status, response = req.next_chunk()
                 if response is None:
                     progress = status.resumable_progress
                     stalled = stalled + 1 if progress <= offset else 0
@@ -248,7 +257,10 @@ class GoogleDrive:
                     offset = max(progress, offset)
             return response
         except Exception as exc:
-            if http_status(exc) != 409:
+            status = http_status(exc)
+            if is_media and req.resumable_uri and status in {404, 410}:
+                raise StorageError("The Google Drive upload session expired. Start a new session.", retry=True) from None
+            if status != 409:
                 raise
             try:
                 return self.get(file_id)

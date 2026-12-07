@@ -19,7 +19,7 @@ SUCCESS = {"completed", "skipped"}
 MAX_INVENTORY = 50_000
 MAX_TRANSFER = 32 * 1024**3
 ISSUES = {"failed", "conflict", "ambiguous", "changed", "existing_unverified"}
-OUTPUT_FIELDS = ("raw_text_path", "text_path", "json_path", "summary_path", "m4a_path", "flac_path")
+OUTPUT_FIELDS = ("text_path", "json_path", "summary_path", "m4a_path", "flac_path")
 
 
 def retry(operation, attempts, on_attempt=lambda attempt: None, *, sleep=time.sleep):
@@ -70,6 +70,10 @@ def new_stage(settings, operations):
 
 def distribute(provider, stage, job, paths, store, persist):
     settings = stage["settings"]
+    raw_transcript = job.get("raw_text_path")
+    if raw_transcript and raw_transcript != job.get("text_path"):
+        # Old jobs may have reported on the intermediate transcript before this retry.
+        stage["files"].pop(Path(raw_transcript).name, None)
     stage.update(status="uploading", started_at=now(), error=None)
     persist()
     try:

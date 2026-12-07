@@ -203,6 +203,80 @@ class StorageTests(unittest.TestCase):
         self.assertTrue(files.create.call_args.kwargs["media_body"].resumable())
         verifying.assert_called_once()
 
+    def test_drive_transport_passes_upload_progress_to_the_sdk(self):
+        try:
+            import httplib2
+            from google.auth.credentials import AnonymousCredentials
+        except ModuleNotFoundError:
+            self.skipTest("Google Drive SDK is not installed")
+
+        chunk_size = 256 * 1024
+        data = b"a" * chunk_size + b"end"
+        self.path.write_bytes(data)
+        item = remote(data, name=self.path.name)
+        folder = {"id": "parent", "driveId": "shared", "mimeType": FOLDER}
+
+        def reply(code, payload=None, **headers):
+            return (httplib2.Response({"status": str(code), "content-type": "application/json", **headers}),
+                    json.dumps(payload).encode() if payload is not None else b"")
+
+        replies = iter([
+            reply(200, folder),
+            reply(200, {"files": []}),
+            reply(200, {"ids": ["f"]}),
+            reply(200, location="https://www.googleapis.com/upload/session"),
+            reply(308, range=f"bytes=0-{chunk_size - 1}"),
+            reply(200, item),
+            reply(200, {"files": [item]}),
+            reply(200, item),
+        ])
+        chunks = []
+
+        def send(connection, uri, method, body, headers):
+            if method == "PUT":
+                chunks.append((headers["content-range"], body.read()))
+            return next(replies)
+
+        with patch.dict(os.environ, {"SERMON_DRIVE_CREDENTIALS_FILE": "/run/secrets/test.json"}), \
+                patch("google.oauth2.service_account.Credentials.from_service_account_file",
+                      return_value=AnonymousCredentials()), \
+                patch.object(httplib2.Http, "_conn_request", side_effect=send), \
+                patch("sermon_transcribe.storage_providers.CHUNK", chunk_size):
+            client = GoogleDrive(self.settings["drive"], self.store)
+            self.addCleanup(client.close)
+            result = client.upload([self.path.name], Artifact.read(self.path), self.settings["drive"], lambda: None)
+        self.assertTrue(result["verified"])
+        self.assertEqual(chunks, [(f"bytes 0-{chunk_size - 1}/{len(data)}", data[:chunk_size]),
+                                  (f"bytes {chunk_size}-{len(data) - 1}/{len(data)}", b"end")])
+
+    def test_drive_expired_session_is_retried(self):
+        service = Mock()
+        request = service.files.return_value.create.return_value
+        request.resumable_uri = "https://www.googleapis.com/upload/session"
+        request.next_chunk.side_effect = [APIError(404), (None, {"id": "reserved"})]
+        drive = GoogleDrive(self.settings["drive"], self.store, service=service)
+        attempted = Mock()
+        result = retry(lambda: drive.finish_create("reserved", {"media_body": object()}), 3,
+                       attempted, sleep=Mock())
+        self.assertEqual(result, {"id": "reserved"})
+        self.assertEqual([call.args[0] for call in attempted.call_args_list], [1, 2])
+
+    def test_retry_omits_intermediate_transcript_from_legacy_stage(self):
+        raw = self.root / "sermon_timestamps.txt"
+        cleaned = self.root / "sermon.txt"
+        cleaned.write_text("Cleaned transcript.", encoding="utf-8")
+        stage = new_stage(self.settings["drive"], self.settings["operations"])
+        stage["files"][raw.name] = {"status": "failed", "attempts": 1}
+        job = {"raw_text_path": str(raw), "text_path": str(cleaned)}
+        drive = Mock()
+        drive.upload.return_value = {"status": "uploaded", "verified": True}
+        with patch("sermon_transcribe.distribution.make_provider", return_value=drive):
+            distribute("drive", stage, job, [cleaned], self.store, lambda: None)
+        self.assertEqual(stage["status"], "completed")
+        self.assertEqual(stage["total_files"], 1)
+        self.assertEqual(set(stage["files"]), {cleaned.name})
+        drive.upload.assert_called_once()
+
     def test_r2_match_conflict_and_atomic_race(self):
         key = "sermons/sermon.m4a"
         settings = self.settings["r2"]

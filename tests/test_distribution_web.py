@@ -139,7 +139,7 @@ class WebDistributionTests(unittest.TestCase):
             self.worker.run_next_job()
         self.assertEqual(set(job["distribution"]["drive"]["files"]), {
             "2026-12-06_sermon.wav", "2026-12-06_sermon.m4a", "2026-12-06_sermon.flac",
-            "2026-12-06_sermon_timestamps.txt", "2026-12-06_sermon.txt",
+            "2026-12-06_sermon.txt",
             "2026-12-06_sermon.json", "2026-12-06_sermon_summary.txt",
         })
         self.assertEqual(set(job["distribution"]["r2"]["files"]), {
