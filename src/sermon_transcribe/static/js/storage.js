@@ -30,7 +30,8 @@
     }
 
     for (const button of storage.querySelectorAll('[data-distribute]')) {
-        button.addEventListener('click', () => showResult(button, document.querySelector('#job-storage-message'), async () => {
+        const message = button.closest('section').querySelector('[data-job-storage-message]');
+        button.addEventListener('click', () => showResult(button, message, async () => {
             const result = await api('jobs/' + encodeURIComponent(button.dataset.job), {
                 provider: button.dataset.distribute,
                 sermon_date: document.querySelector('#recording-date').value,
@@ -40,7 +41,9 @@
         }));
     }
     if (storage.querySelector('[data-active-distribution]')) {
-        setTimeout(() => window.location.reload(), 4000);
+        setInterval(() => {
+            if (!storage.querySelector('.st-transfer-details[open]')) window.location.reload();
+        }, 4000);
     }
 
     const forms = storage.querySelectorAll('[data-settings-group]');
