@@ -7,10 +7,9 @@
     {% if unavailable %}
     <p>Set AUTH_USERNAME and AUTH_PASSWORD in the deployment configuration to use storage integrations.</p>
     {% else %}
-    <form id="storage-settings">
         {% for name, label in providers.items() %}
         {% set config = settings[name] %}
-        <section class="st-card">
+        <form class="st-card" data-settings-group="{{ name }}">
             <h2>{{ label }}</h2>
             <p>{{ 'Credential configuration detected.' if credentials[name] else 'Credentials need to be supplied in the deployment configuration.' }}</p>
             <div class="st-storage-grid">
@@ -21,8 +20,12 @@
                 <label>Parent folder ID <input class="st-input" name="drive.parent" value="{{ config.parent }}"></label>
                 {% else %}
                 <label>Bucket <input class="st-input" name="r2.bucket" value="{{ config.bucket }}"></label>
-                <label>Region <input class="st-input" name="r2.region" value="{{ config.region }}"></label>
-                <label>Object key prefix <input class="st-input" name="r2.prefix" value="{{ config.prefix }}"></label>
+                <label>Region <input class="st-input" name="r2.region" value="{{ config.region }}" aria-describedby="r2-region-help">
+                    <small id="r2-region-help">Use auto for Cloudflare R2.</small>
+                </label>
+                <label>Object key prefix <input class="st-input" name="r2.prefix" value="{{ config.prefix }}" aria-describedby="r2-prefix-help">
+                    <small id="r2-prefix-help">Optional folder-like path in the bucket, such as sermons.</small>
+                </label>
                 <p>The HTTPS endpoint is set by the deployment configuration.</p>
                 {% endif %}
                 <label>Destination folder template <input class="st-input" name="{{ name }}.directory" value="{{ config.directory }}"></label>
@@ -36,10 +39,14 @@
                 <label>Upload attempts <input class="st-input" type="number" min="1" max="6" required name="{{ name }}.attempts" value="{{ config.attempts }}"></label>
                 <label><input type="checkbox" name="{{ name }}.verify" {{ 'checked' if config.verify }}> Verify uploads after writing</label>
             </div>
-            <button class="st-btn st-btn-secondary" type="button" data-test-provider="{{ name }}">Test saved connection</button>
-        </section>
+            <div class="st-storage-actions">
+                <button class="st-btn st-btn-primary" type="submit">Save {{ 'Google Drive' if name == 'drive' else 'R2' }} settings</button>
+                <button class="st-btn st-btn-secondary" type="button" data-test-provider="{{ name }}">Test saved connection</button>
+            </div>
+            <p data-settings-message role="status"></p>
+        </form>
         {% endfor %}
-        <section class="st-card">
+        <form class="st-card" data-settings-group="operations">
             <h2>Retention and archive operations</h2>
             <div class="st-storage-grid">
                 <label>Local retention in days (0 keeps files)
@@ -51,10 +58,9 @@
                 <label><input type="checkbox" name="operations.manifest" {{ 'checked' if settings.operations.manifest }}> Generate a media manifest</label>
                 <label>Manifest object key <input class="st-input" name="operations.manifest_key" value="{{ settings.operations.manifest_key }}"></label>
             </div>
-            <button type="submit" class="st-btn st-btn-primary">Save storage settings</button>
-            <p id="storage-message" role="status"></p>
-        </section>
-    </form>
+            <button type="submit" class="st-btn st-btn-primary">Save retention and archive settings</button>
+            <p data-settings-message role="status"></p>
+        </form>
 
     <section class="st-card" id="archive-operations">
         <h2>Historical archive</h2>

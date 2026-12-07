@@ -43,30 +43,49 @@
         setTimeout(() => window.location.reload(), 4000);
     }
 
-    const form = document.querySelector('#storage-settings');
-    if (!form) return;
-    const settingsMessage = document.querySelector('#storage-message');
-    form.addEventListener('submit', event => {
-        event.preventDefault();
+    const forms = storage.querySelectorAll('[data-settings-group]');
+    if (!forms.length) return;
+
+    function formSettings(form) {
         const data = {};
         for (const field of form.elements) {
             if (!field.name) continue;
-            const [group, key] = field.name.split('.');
-            data[group] ??= {};
-            data[group][key] = field.type === 'checkbox' ? field.checked :
+            const key = field.name.split('.')[1];
+            data[key] = field.type === 'checkbox' ? field.checked :
                 field.type === 'number' ? field.valueAsNumber : field.value;
         }
-        showResult(event.submitter, settingsMessage, async () => (await api('settings', data)).message);
-    });
+        return data;
+    }
 
-    for (const button of form.querySelectorAll('[data-test-provider]')) {
-        button.insertAdjacentElement('afterend', Object.assign(document.createElement('p'), {role: 'status'}));
-        button.addEventListener('click', () => showResult(button, button.nextElementSibling, async () => {
-            const result = await api('test/' + button.dataset.testProvider, {});
-            const capability = result.can_add_children === true ? ' Drive reports permission to add files.'
-                : result.can_add_children === false ? ' Drive reports no permission to add files.' : '';
-            return result.message + capability;
-        }));
+    for (const form of forms) {
+        const group = form.dataset.settingsGroup;
+        const message = form.querySelector('[data-settings-message]');
+        const save = form.querySelector('[type="submit"]');
+        const test = form.querySelector('[data-test-provider]');
+        let saved = JSON.stringify(formSettings(form));
+        form.addEventListener('submit', event => {
+            event.preventDefault();
+            if (save.disabled || test?.disabled) return;
+            const data = formSettings(form);
+            showResult(save, message, async () => {
+                const result = await api('settings/' + group, data);
+                saved = JSON.stringify(data);
+                return result.message;
+            });
+        });
+        test?.addEventListener('click', () => {
+            if (save.disabled) return;
+            if (saved !== JSON.stringify(formSettings(form))) {
+                message.textContent = 'Save this card’s changes before testing the connection.';
+                return;
+            }
+            showResult(test, message, async () => {
+                const result = await api('test/' + group, {});
+                const capability = result.can_add_children === true ? ' Drive reports permission to add files.'
+                    : result.can_add_children === false ? ' Drive reports no permission to add files.' : '';
+                return result.message + capability;
+            });
+        });
     }
 
     const scope = document.querySelector('#archive-scope');

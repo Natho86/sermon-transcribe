@@ -171,6 +171,29 @@ class WebDistributionTests(unittest.TestCase):
             leaked["r2"]["secret"] = "should-not-be-accepted"
             self.assertEqual(self.client.post(api, json=leaked, headers=self.headers).status_code, 400)
 
+    def test_storage_cards_save_independently_and_test_saved_values(self):
+        api = "/api/storage/settings/"
+        drive = {**DEFAULTS["drive"], "enabled": True, "shared_drive": "shared", "parent": "parent"}
+        r2 = {**DEFAULTS["r2"], "enabled": True, "bucket": "sermons-test", "region": "auto", "prefix": "media"}
+        operations = {**DEFAULTS["operations"], "retention_days": 30}
+        with patch.dict(webapp.os.environ, {"SERMON_R2_ENDPOINT": "https://storage.example.invalid"}):
+            self.assertEqual(self.client.post(api + "drive", json=drive, headers=self.headers).status_code, 200)
+            self.assertEqual(self.client.post(api + "r2", json={**r2, "region": "WEUR"},
+                                              headers=self.headers).status_code, 400)
+            self.assertEqual(self.client.post(api + "r2", json=r2, headers=self.headers).status_code, 200)
+            self.assertEqual(self.client.post(api + "operations", json=operations,
+                                              headers=self.headers).status_code, 200)
+        self.assertEqual(self.worker.settings(), {"drive": drive, "r2": r2, "operations": operations})
+        with patch("sermon_transcribe.distribution_web.make_provider") as provider:
+            provider.return_value.test.return_value = {"message": "Bucket list access confirmed."}
+            result = self.client.post("/api/storage/test/r2", json={}, headers=self.headers)
+        self.assertEqual(result.status_code, 200)
+        provider.assert_called_once_with("r2", r2, self.worker.store)
+        provider.return_value.test.assert_called_once_with("media/")
+        page = self.client.get("/storage").data
+        self.assertIn(b"Save Google Drive settings", page)
+        self.assertIn(b"Save R2 settings", page)
+
     def test_archive_actions_are_serialised_and_recover_after_restart(self):
         settings = deepcopy(DEFAULTS)
         settings["drive"]["enabled"] = True

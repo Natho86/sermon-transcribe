@@ -349,17 +349,24 @@ def register_storage(app, get_worker, authenticated):
                                    csrf=session.setdefault("storage_csrf", secrets.token_urlsafe(32)))
 
     @blueprint.post("/api/storage/settings")
+    @blueprint.post("/api/storage/settings/<group>")
     @login_required
-    def storage_settings():
+    def storage_settings(group=None):
         service = worker()
-        try:
-            settings = validate_settings(request.get_json())
-        except ValueError as exc:
-            return jsonify(error=str(exc)), 400
-        service.store.put("settings", "storage", settings)
-        service.next_schedule = 0
+        if group is not None and group not in DEFAULTS:
+            abort(404)
+        data = request.get_json()
+        with service.lock:
+            if group is not None:
+                data = {**service.settings(), group: data}
+            try:
+                settings = validate_settings(data)
+            except ValueError as exc:
+                return jsonify(error=str(exc)), 400
+            service.store.put("settings", "storage", settings)
+            service.next_schedule = 0
         service.wake.set()
-        return jsonify(message="Storage settings saved.")
+        return jsonify(message="Storage settings saved." if group is None else "Settings saved.")
 
     @blueprint.post("/api/storage/test/<provider>")
     @login_required
