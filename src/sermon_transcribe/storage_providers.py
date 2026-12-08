@@ -206,16 +206,34 @@ class GoogleDrive:
             raise DestinationConflict("Multiple Google Drive entries have the same destination name.")
         return first
 
-    def reserved_id(self, parent, name):
-        key = f"{self.settings['shared_drive']}/{parent}/{name}"
-        file_id = self.store.get("drive_ids", key)
-        if not file_id:
-            file_id = self.files.generateIds(count=1, space="drive").execute()["ids"][0]
-            self.store.put("drive_ids", key, file_id)
+    def reserve_id(self, key):
+        file_id = self.files.generateIds(count=1, space="drive").execute()["ids"][0]
+        self.store.put("drive_ids", key, file_id)
         return file_id
 
     def create(self, parent, name, *, folder=False, artifact=None):
-        file_id = self.reserved_id(parent, name)
+        key = f"{self.settings['shared_drive']}/{parent}/{name}"
+        reservation = self.store.get("drive_ids", key)
+        # Bare IDs include older reservations whose writes may still be unconfirmed.
+        confirmed = isinstance(reservation, dict)
+        file_id = reservation["id"] if confirmed else reservation or self.reserve_id(key)
+        record = self.create_with_id(file_id, parent, name, folder, artifact, confirmed)
+        if record is None or record.get("trashed"):
+            # A cached ID can still be consumed after its entry leaves the destination.
+            if self.lookup(parent, name) is not None:
+                raise DestinationConflict("Another Google Drive entry now occupies this destination.")
+            file_id = self.reserve_id(key)
+            record = self.create_with_id(file_id, parent, name, folder, artifact, False)
+        if (record.get("trashed") or record.get("name") != name or parent not in record.get("parents", [])
+                or record.get("driveId") != self.settings["shared_drive"]):
+            raise DestinationConflict("The reserved Google Drive entry was moved, renamed or trashed during the upload.")
+        self.store.put("drive_ids", key, {"id": file_id})
+        visible = self.lookup(parent, name)
+        if visible and visible["id"] != file_id:
+            raise DestinationConflict("Another Google Drive entry now occupies this destination.")
+        return record
+
+    def create_with_id(self, file_id, parent, name, folder, artifact, confirmed):
         body = {"id": file_id, "name": name, "parents": [parent]}
         if folder:
             body["mimeType"] = FOLDER
@@ -225,18 +243,10 @@ class GoogleDrive:
 
             with artifact.path.open("rb") as stream:
                 args["media_body"] = MediaIoBaseUpload(stream, content_type(name), chunksize=CHUNK, resumable=True)
-                record = self.finish_create(file_id, args)
-        else:
-            record = self.finish_create(file_id, args)
-        if (record.get("trashed") or record.get("name") != name or parent not in record.get("parents", [])
-                or record.get("driveId") != self.settings["shared_drive"]):
-            raise DestinationConflict("The reserved Google Drive entry was moved or renamed.")
-        visible = self.lookup(parent, name)
-        if visible and visible["id"] != file_id:
-            raise DestinationConflict("Another Google Drive entry now occupies this destination.")
-        return record
+                return self.finish_create(file_id, args, confirmed=confirmed, artifact=artifact)
+        return self.finish_create(file_id, args, confirmed=confirmed)
 
-    def finish_create(self, file_id, args):
+    def finish_create(self, file_id, args, *, confirmed=False, artifact=None):
         req = self.files.create(**args)
         is_media = "media_body" in args
         try:
@@ -263,11 +273,18 @@ class GoogleDrive:
             if status != 409:
                 raise
             try:
-                return self.get(file_id)
+                record = self.get(file_id)
             except Exception as lookup_error:
                 if http_status(lookup_error) == 404:
+                    if confirmed:
+                        return None
                     raise StorageError("Waiting for a previous Google Drive write to become visible.", retry=True) from None
                 raise
+            if artifact and not record.get("trashed") and not drive_match(
+                record, artifact.size, artifact.sha256, artifact.md5
+            ):
+                raise DestinationConflict("A previous Google Drive write has different content at the reserved ID.") from None
+            return record
 
     def folder(self, parts):
         parent = self.root()["id"]

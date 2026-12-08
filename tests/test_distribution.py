@@ -179,9 +179,92 @@ class StorageTests(unittest.TestCase):
         self.assertEqual(client.folder(["2026"]), "generated")
         self.assertEqual(files.create.call_args.kwargs["body"]["id"], "generated")
         self.assertEqual(files.get.call_args.kwargs["fileId"], "generated")
-        reopened = GoogleDrive(self.settings["drive"], JobStore(self.root / "config"), service=service)
-        self.assertEqual(reopened.reserved_id("parent", "2026"), "generated")
+        reopened = JobStore(self.root / "config")
+        self.assertEqual(reopened.get("drive_ids", "shared/parent/2026"), {"id": "generated"})
         files.generateIds.assert_called_once()
+
+    def test_drive_delivery_retry_replaces_trashed_or_confirmed_missing_reservation(self):
+        try:
+            import googleapiclient.http
+        except ModuleNotFoundError:
+            self.skipTest("Google Drive SDK is not installed")
+        name = self.path.name
+        root = {"id": "parent", "driveId": "shared", "mimeType": FOLDER}
+        month = {"id": "month", "name": "12", "driveId": "shared", "parents": ["parent"], "mimeType": FOLDER}
+        item = remote(self.path.read_bytes(), name=name, file_id="new", parents=["month"])
+        key = f"shared/month/{name}"
+        for deleted in ("trashed", "permanent"):
+            with self.subTest(deleted=deleted):
+                service = Mock()
+                files = service.files.return_value
+                previous = (response({**item, "id": "old", "trashed": True}) if deleted == "trashed" else
+                            Mock(execute=Mock(side_effect=APIError(404))))
+                files.get.side_effect = [response(root), previous, response(item)]
+                files.list.side_effect = [response({"files": records}) for records in ([month], [], [], [item])]
+                files.create.return_value.next_chunk.side_effect = [APIError(409), (None, item)]
+                files.generateIds.return_value = response({"ids": ["new"]})
+                self.store.put("drive_ids", key, "old" if deleted == "trashed" else {"id": "old"})
+                settings = {**self.settings["drive"], "directory": "{month}"}
+                stage = new_stage(settings, self.settings["operations"])
+                stage["files"][name] = {"status": "conflict", "attempts": 1}
+                drive = GoogleDrive(settings, self.store, service=service)
+                with patch("sermon_transcribe.distribution.make_provider", return_value=drive):
+                    distribute("drive", stage, {"sermon_date": "2026-12-06"}, [self.path], self.store, lambda: None)
+
+                self.assertEqual(stage["status"], "completed", stage)
+                self.assertEqual(stage["files"][name]["remote_id"], "new")
+                self.assertTrue(stage["files"][name]["verified"])
+                self.assertEqual(stage["files"][name]["attempts"], 2)
+                self.assertEqual([call.kwargs["body"]["id"] for call in files.create.call_args_list], ["old", "new"])
+                self.assertEqual(self.store.get("drive_ids", key), {"id": "new"})
+
+    def test_drive_pending_write_with_missing_id_keeps_reservation(self):
+        service = Mock()
+        files = service.files.return_value
+        key = "shared/parent/12"
+        self.store.put("drive_ids", key, "pending")
+        files.create.return_value.execute.side_effect = APIError(409)
+        files.get.return_value.execute.side_effect = APIError(404)
+        drive = GoogleDrive(self.settings["drive"], self.store, service=service)
+        with self.assertRaises(StorageError) as caught:
+            drive.create("parent", "12", folder=True)
+        self.assertTrue(caught.exception.retry)
+        files.generateIds.assert_not_called()
+        self.assertEqual(self.store.get("drive_ids", key), "pending")
+
+    def test_drive_trashed_reservation_preserves_racing_live_destination(self):
+        service = Mock()
+        files = service.files.return_value
+        key = "shared/parent/12"
+        self.store.put("drive_ids", key, "old")
+        files.create.return_value.execute.side_effect = APIError(409)
+        files.get.return_value = response({"id": "old", "trashed": True})
+        files.list.return_value = response({"files": [{"id": "live", "name": "12", "mimeType": FOLDER}]})
+        drive = GoogleDrive(self.settings["drive"], self.store, service=service)
+        with self.assertRaisesRegex(DestinationConflict, "occupies this destination"):
+            drive.create("parent", "12", folder=True)
+        files.generateIds.assert_not_called()
+        files.create.assert_called_once()
+
+    def test_drive_recovery_checks_previous_content_even_when_verification_is_disabled(self):
+        try:
+            import googleapiclient.http
+        except ModuleNotFoundError:
+            self.skipTest("Google Drive SDK is not installed")
+        service = Mock()
+        files = service.files.return_value
+        name = self.path.name
+        self.store.put("drive_ids", f"shared/parent/{name}", "old")
+        root = {"id": "parent", "driveId": "shared", "mimeType": FOLDER}
+        previous = remote(b"previous sermon content", name=name, file_id="old")
+        files.get.side_effect = [response(root), response(previous)]
+        files.list.return_value = response({"files": []})
+        files.create.return_value.next_chunk.side_effect = APIError(409)
+        settings = {**self.settings["drive"], "verify": False}
+        drive = GoogleDrive(settings, self.store, service=service)
+        with self.assertRaisesRegex(DestinationConflict, "different content"):
+            drive.upload([name], self.info, settings, Mock())
+        files.generateIds.assert_not_called()
 
     def test_drive_resumable_upload_and_verification(self):
         try:
