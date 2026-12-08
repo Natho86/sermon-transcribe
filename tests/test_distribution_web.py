@@ -272,6 +272,28 @@ class WebDistributionTests(unittest.TestCase):
         self.assertEqual([job["recorded"] for job in response.json["jobs"]], ["2026-01-03", "2026-01-10"])
         self.assertEqual([call.kwargs["source_path"].stem for call in transcribe.call_args_list], names)
 
+    def test_delete_removes_local_job_and_blocks_while_delivery_is_pending(self):
+        directory = self.worker.output_root / "remove"
+        directory.mkdir()
+        (directory / "sermon.txt").write_text("Local transcript.", encoding="utf-8")
+        job = {"job_id": "remove", "status": "completed", "filename": "sermon.wav",
+               "distribution": {"drive": {"status": "pending"}}}
+        self.jobs["remove"] = job
+        self.worker.save_job(job)
+        blocked = self.client.delete("/job/remove?delete_files=true")
+        self.assertEqual(blocked.status_code, 409)
+        self.assertIn("delivery to finish", blocked.json["error"])
+        self.assertTrue(directory.exists())
+        self.assertIsNotNone(self.worker.store.get("job", "remove"))
+
+        job["distribution"]["drive"]["status"] = "completed"
+        deleted = self.client.delete("/job/remove")
+        self.assertEqual(deleted.status_code, 200)
+        self.assertEqual(deleted.json["removed_job_ids"], ["remove"])
+        self.assertNotIn("remove", self.jobs)
+        self.assertIsNone(self.worker.store.get("job", "remove"))
+        self.assertFalse(directory.exists())
+
     def test_archive_actions_are_serialised_and_recover_after_restart(self):
         settings = deepcopy(DEFAULTS)
         settings["drive"]["enabled"] = True

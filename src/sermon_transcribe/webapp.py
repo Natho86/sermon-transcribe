@@ -2296,8 +2296,12 @@ def delete_job(job_id: str):
         job = jobs.get(job_id)
         if not job:
             return jsonify({"error": "Job not found"}), 404
-        if job["status"] not in finished or active_distribution(job) or zip_readers[job_id]:
+        if job["status"] not in finished:
             return jsonify({"error": "Wait for this job to finish"}), 409
+        if active_distribution(job):
+            return jsonify({"error": "Wait for delivery to finish before deleting this sermon."}), 409
+        if zip_readers[job_id]:
+            return jsonify({"error": "Wait for the ZIP download to finish preparing, then try again."}), 409
         if delete_files and job["status"] != "completed":
             return jsonify({"error": "Choose a completed job to delete its sermon"}), 409
 

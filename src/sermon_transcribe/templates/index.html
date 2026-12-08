@@ -562,6 +562,21 @@
         </div>
     </form>
 </dialog>
+<dialog class="st-reprocess-dialog" id="deleteDialog" aria-labelledby="deleteTitle" aria-describedby="deleteDescription">
+    <form id="deleteForm">
+        <div class="st-modal-header">
+            <h2 class="st-modal-title" id="deleteTitle">Delete sermon?</h2>
+        </div>
+        <div class="st-modal-body">
+            <p id="deleteDescription"></p>
+            <p id="deleteError" class="st-alert-error" role="alert" hidden></p>
+        </div>
+        <div class="st-modal-footer">
+            <button type="button" class="st-btn st-btn-secondary" id="deleteCancel" autofocus>Cancel</button>
+            <button type="submit" class="st-btn st-btn-secondary st-btn-destructive" id="deleteConfirm">Delete</button>
+        </div>
+    </form>
+</dialog>
 {% endblock %}
 {% block scripts %}
 <script>
@@ -730,7 +745,8 @@
                 let changed = false;
                 for (const job of data.jobs) {
                     const previous = jobs[job.job_id];
-                    if ((!storageAvailable && !job.folder_job && socket?.connected) ||
+                    if (deletedJobIds.has(job.job_id) ||
+                        (!storageAvailable && !job.folder_job && socket?.connected) ||
                         (previous && previous.updated_at === job.updated_at)) continue;
                     jobs[job.job_id] = job;
                     changed = true;
@@ -1948,7 +1964,7 @@
             link.download = '';
             link.click();
         });
-        deleteSelected.addEventListener('click', deleteSelectedJobs);
+        deleteSelected.addEventListener('click', () => openDeleteDialog([...selectedJobs], true));
         applyFilters();
     }
 
@@ -2044,7 +2060,7 @@
         // Handle delete button clicks
         const deleteBtn = e.target.closest('.delete-btn');
         if (deleteBtn) {
-            deleteJob(deleteBtn.dataset.jobId);
+            openDeleteDialog([deleteBtn.dataset.jobId], false);
         }
 
         // Handle cancel button clicks
@@ -2091,64 +2107,81 @@
     async function requestJobDeletion(jobId, deleteFiles = false) {
         const query = deleteFiles ? '?delete_files=true' : '';
         const response = await fetch(`/job/${encodeURIComponent(jobId)}${query}`, { method: 'DELETE' });
-        const data = await response.json();
-        if (!response.ok) throw new Error(data.error);
+        const data = await response.json().catch(() => null);
+        if (!response.ok) throw new Error(data?.error || `The server rejected the deletion (HTTP ${response.status}).`);
+        if (!data?.removed_job_ids?.includes(jobId)) {
+            throw new Error('The server did not confirm the deletion. Refresh the page and check that you are signed in.');
+        }
         for (const id of data.removed_job_ids) {
             deletedJobIds.add(id);
             selectedJobs.delete(id);
             delete jobs[id];
         }
-        return data;
     }
 
-    async function deleteJob(jobId) {
-        const job = jobs[jobId];
-        if (!job || deletingJobs) return;
+    const deleteDialog = document.getElementById('deleteDialog');
+    const deleteDescription = document.getElementById('deleteDescription');
+    const deleteError = document.getElementById('deleteError');
+    const deleteCancel = document.getElementById('deleteCancel');
+    const deleteConfirm = document.getElementById('deleteConfirm');
+    let deleteRequest;
 
-        if (!confirm(`Permanently delete "${job.filename}" and its files in the app's job storage?`)) return;
+    function openDeleteDialog(ids, deleteFiles) {
+        const targets = ids.filter(id => jobs[id]);
+        if (deletingJobs || deleteDialog.open || !targets.length) return;
+        deleteRequest = {ids: targets, deleteFiles};
+        const subject = targets.length === 1 ? `“${jobs[targets[0]].filename}”` : `these ${targets.length} selected sermons`;
+        deleteDescription.textContent = `Permanently delete ${subject} and its local files? Files on Google Drive and R2 stay in place.`;
+        deleteConfirm.textContent = targets.length === 1 ? 'Delete sermon' : `Delete ${targets.length} sermons`;
+        deleteError.hidden = true;
+        deleteDialog.showModal();
+    }
 
+    deleteCancel.addEventListener('click', () => deleteDialog.close());
+    deleteDialog.addEventListener('cancel', event => {
+        if (deletingJobs) event.preventDefault();
+    });
+    deleteDialog.addEventListener('close', () => {
+        if (document.activeElement === document.body) document.getElementById('jobSearch')?.focus({preventScroll: true});
+    });
+
+    document.getElementById('deleteForm').addEventListener('submit', async event => {
+        event.preventDefault();
+        if (deletingJobs || !deleteRequest) return;
+        const {ids, deleteFiles} = deleteRequest;
         deletingJobs = true;
-        renderJobs();
+        deleteCancel.disabled = deleteConfirm.disabled = true;
+        deleteError.hidden = true;
+        deleteConfirm.textContent = 'Deleting…';
+        const errors = [];
+        const remaining = [];
         try {
-            const data = await requestJobDeletion(jobId);
-            showSimpleNotification(data.message, 'success');
-        } catch (error) {
-            showSimpleNotification('Could not delete job. ' + error.message, 'error');
+            for (const id of ids) {
+                try {
+                    await requestJobDeletion(id, deleteFiles);
+                } catch (error) {
+                    remaining.push(id);
+                    errors.push(`${jobs[id]?.filename || id}: ${error.message}`);
+                }
+            }
         } finally {
             deletingJobs = false;
+            deleteCancel.disabled = deleteConfirm.disabled = false;
             renderJobs();
         }
-    }
-
-    async function deleteSelectedJobs() {
-        if (deletingJobs || !selectedJobs.size) return;
-        const ids = [...selectedJobs];
-        const description = ids.length === 1 ? 'the selected job' : `all ${ids.length} selected jobs`;
-        if (!confirm(`Permanently delete ${description}?\n\nThis removes the recordings, transcripts and outputs in the app's job storage.`)) return;
-
-        deletingJobs = true;
-        renderJobs();
-        const errors = [];
-        for (const id of ids) {
-            if (deletedJobIds.has(id)) continue;
-            const job = jobs[id];
-            try {
-                await requestJobDeletion(id, true);
-            } catch (error) {
-                errors.push(`${job.filename}: ${error.message}`);
-            }
-        }
-        deletingJobs = false;
-        renderJobs();
-
-        const count = ids.filter(id => deletedJobIds.has(id)).length;
-        const result = `${count} selected job${count === 1 ? '' : 's'} deleted.`;
-        if (errors.length) {
-            showSimpleNotification(`${result} ${errors.length} could not be deleted. ${errors[0]}`, 'error');
-        } else {
+        const count = ids.length - remaining.length;
+        const result = `${count} sermon${count === 1 ? '' : 's'} deleted.`;
+        if (!remaining.length) {
+            deleteDialog.close();
             showSimpleNotification(result, 'success');
+            return;
         }
-    }
+        deleteRequest.ids = remaining;
+        deleteConfirm.textContent = remaining.length === 1 ? 'Retry delete' : `Retry ${remaining.length} deletions`;
+        deleteError.textContent = `${result} ${errors.join(' ')}`;
+        deleteError.hidden = false;
+        deleteCancel.focus();
+    });
 
     const reprocessDialog = document.getElementById('reprocessDialog');
     const reprocessForm = document.getElementById('reprocessForm');
