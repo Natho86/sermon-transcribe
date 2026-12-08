@@ -21,7 +21,7 @@ RUN python3 -m pip install --no-cache-dir --upgrade pip \
   && python3 -m pip install --no-cache-dir \
     faster-whisper \
     ctranslate2 \
-    flask \
+    "flask>=3.1,<4" \
     flask-socketio \
     python-socketio \
     eventlet \

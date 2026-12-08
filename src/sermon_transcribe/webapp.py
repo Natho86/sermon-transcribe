@@ -17,6 +17,7 @@ from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 from flask import Flask, abort, jsonify, render_template, request, send_file, redirect, url_for, session
 from flask_socketio import SocketIO, emit
 from flask_login import LoginManager, UserMixin, login_user, logout_user, login_required, current_user
+from werkzeug.exceptions import RequestEntityTooLarge
 from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.utils import secure_filename
 from urllib.parse import urlparse, urljoin
@@ -70,6 +71,8 @@ app.config["SESSION_COOKIE_SECURE"] = os.environ.get("SESSION_COOKIE_SECURE", ""
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 app.config["PERMANENT_SESSION_LIFETIME"] = 3600  # 1 hour session timeout
+MAX_TRANSCRIPT_UPLOAD_BYTES = 8 * 1024 * 1024
+TRANSCRIPT_FORM_OVERHEAD_BYTES = 64 * 1024
 
 # Setup Flask-Login
 login_manager = LoginManager()
@@ -81,6 +84,9 @@ login_manager.login_message = "Please log in to access this page."
 users = {}
 auth_username = os.environ.get("AUTH_USERNAME")
 auth_password = os.environ.get("AUTH_PASSWORD")
+
+if bool(auth_username) != bool(auth_password):
+    raise RuntimeError("Set both AUTH_USERNAME and AUTH_PASSWORD, or leave both empty for local open-access mode.")
 
 if auth_username and auth_password:
     # Store hashed password for security
@@ -706,6 +712,7 @@ def index():
     response = app.make_response(render_template(
         "index.html", folder_processing_enabled=bool(app.config["SERMON_FOLDER_ROOT"]),
         max_bulk_download_jobs=MAX_BULK_DOWNLOAD_JOBS,
+        max_transcript_upload_bytes=MAX_TRANSCRIPT_UPLOAD_BYTES,
         storage_available=bool(users),
         configured_providers=[key for key, value in storage_settings().items()
                               if key in STORAGE_PROVIDERS and value["enabled"]],
@@ -1812,12 +1819,21 @@ def retranscribe(job_id: str):
 @login_required
 def upload_transcript():
     """Handle raw transcript upload and optionally use the active AI provider."""
-    if "transcript" not in request.files:
+    request.max_content_length = min(
+        app.config["MAX_CONTENT_LENGTH"], MAX_TRANSCRIPT_UPLOAD_BYTES + TRANSCRIPT_FORM_OVERHEAD_BYTES,
+    )
+    error = f"Transcript files must be no larger than {MAX_TRANSCRIPT_UPLOAD_BYTES // (1024 * 1024)} MiB."
+    try:
+        file = request.files.get("transcript")
+    except RequestEntityTooLarge:
+        return jsonify({"error": error}), 413
+    if file is None:
         return jsonify({"error": "No file provided"}), 400
-
-    file = request.files["transcript"]
     if file.filename == "":
         return jsonify({"error": "No file selected"}), 400
+    uploaded_bytes = file.read(MAX_TRANSCRIPT_UPLOAD_BYTES + 1)
+    if len(uploaded_bytes) > MAX_TRANSCRIPT_UPLOAD_BYTES:
+        return jsonify({"error": error}), 413
     try:
         component(file.filename)
         recorded = validated_recording_date(request.form.get("sermon_date", ""), file.filename)
@@ -1828,16 +1844,7 @@ def upload_transcript():
 
     provider_info = get_active_provider() if do_cleanup else None
 
-    # Generate job ID
-    job_id = secrets.token_hex(16)
-
-    # Create output directory
-    output_dir = app.config["OUTPUT_FOLDER"] / job_id
-    ensure_dir(output_dir)
-
-    # Read transcript content
     try:
-        uploaded_bytes = file.read()
         transcript_content = uploaded_bytes.decode("utf-8").strip()
         size_bytes = len(uploaded_bytes)
         del uploaded_bytes
@@ -1846,6 +1853,10 @@ def upload_transcript():
 
     if not transcript_content:
         return jsonify({"error": "Transcript file is empty"}), 400
+
+    job_id = secrets.token_hex(16)
+    output_dir = app.config["OUTPUT_FOLDER"] / job_id
+    ensure_dir(output_dir)
 
     # Save raw transcript - sanitize filename to prevent path traversal
     safe_filename = secure_filename(file.filename) if file.filename else "transcript.txt"

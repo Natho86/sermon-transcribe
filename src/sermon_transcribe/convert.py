@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 from typing import Iterable, List, Optional
 
-from sermon_transcribe.io_utils import ensure_dir, normalize_extensions, readable_path
+from sermon_transcribe.io_utils import check_output_collisions, ensure_dir, normalize_extensions, readable_path
 
 
 DEFAULT_EXTENSIONS = ".wav"
@@ -154,14 +154,19 @@ def main() -> None:
 
     input_path = Path(args.input).expanduser()
     output_dir = Path(args.output).expanduser()
-    ensure_dir(output_dir)
-
     extensions = normalize_extensions(args.extensions)
     files = collect_audio_files(input_path, args.recursive, extensions)
 
     if not files:
         print("No audio files found.", file=sys.stderr)
         sys.exit(1)
+
+    planned = [(path, output_path_for(path, output_dir)) for path in files]
+    try:
+        check_output_collisions(planned)
+    except ValueError as exc:
+        parser.error(str(exc))
+    ensure_dir(output_dir)
 
     failures = 0
     show_stats = args.jobs <= 1
@@ -183,8 +188,7 @@ def main() -> None:
             return f"[{index}/{total}] Conversion failed: {exc}"
 
     if args.jobs <= 1:
-        for idx, source_path in enumerate(files, start=1):
-            target_path = output_path_for(source_path, output_dir)
+        for idx, (source_path, target_path) in enumerate(planned, start=1):
             if args.skip_existing and not args.reprocess and target_path.exists():
                 print(f"[{idx}/{len(files)}] Skipping {readable_path(target_path)}", flush=True)
                 continue
@@ -201,8 +205,7 @@ def main() -> None:
 
         futures = {}
         with ThreadPoolExecutor(max_workers=args.jobs) as executor:
-            for idx, source_path in enumerate(files, start=1):
-                target_path = output_path_for(source_path, output_dir)
+            for idx, (source_path, target_path) in enumerate(planned, start=1):
                 if args.skip_existing and not args.reprocess and target_path.exists():
                     print(f"[{idx}/{len(files)}] Skipping {readable_path(target_path)}", flush=True)
                     continue

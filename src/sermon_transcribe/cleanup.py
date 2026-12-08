@@ -11,7 +11,7 @@ from typing import Iterable, List
 
 from sermon_transcribe.ai import AIClient, CreditBalanceError, GenerationError, configure_ai_logging, estimate_tokens
 from sermon_transcribe.bible_references import MAX_REFERENCES, NO_REFERENCES, normalize_bible_references
-from sermon_transcribe.io_utils import ensure_dir, readable_path
+from sermon_transcribe.io_utils import check_output_collisions, ensure_dir, readable_path
 
 
 DEFAULT_MODEL = "claude-sonnet-4-5-20250929"
@@ -659,11 +659,21 @@ def main() -> None:
         print("No transcript text files found.", file=sys.stderr)
         sys.exit(1)
 
+    planned = []
+    for file_path in files:
+        target_dir = output_dir or file_path.parent
+        output_path = cleaned_output_path(file_path, target_dir, args.suffix, args.raw_suffix)
+        summary_path = summary_output_path(file_path, target_dir, args.summary_suffix, args.raw_suffix)
+        planned.append((file_path, (output_path, summary_path)))
+    try:
+        check_output_collisions((source, target) for source, outputs in planned for target in outputs)
+    except ValueError as exc:
+        parser.error(str(exc))
+
     failures = 0
-    for idx, file_path in enumerate(files, start=1):
+    for idx, (file_path, (output_path, summary_path)) in enumerate(planned, start=1):
         client = AIClient("anthropic", args.model, api_key, job_id=file_path.name, timeout=args.timeout)
-        target_dir = output_dir if output_dir else file_path.parent
-        ensure_dir(target_dir)
+        ensure_dir(output_dir or file_path.parent)
         raw_path = file_path
         if args.raw_suffix and not file_path.stem.endswith(args.raw_suffix):
             candidate = file_path.with_name(f"{file_path.stem}{args.raw_suffix}{file_path.suffix}")
@@ -674,8 +684,6 @@ def main() -> None:
                 raw_path = candidate
                 print(f"  Renamed raw transcript to {readable_path(raw_path)}", flush=True)
 
-        output_path = cleaned_output_path(raw_path, target_dir, args.suffix, args.raw_suffix)
-        summary_path = summary_output_path(raw_path, target_dir, args.summary_suffix, args.raw_suffix)
         print(f"[{idx}/{len(files)}] Cleaning {readable_path(raw_path)}", flush=True)
         try:
             with client.report():

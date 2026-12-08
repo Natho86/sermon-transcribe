@@ -3,7 +3,7 @@ import os
 import sys
 from pathlib import Path
 
-from sermon_transcribe.io_utils import collect_audio_files, ensure_dir, normalize_extensions
+from sermon_transcribe.io_utils import check_output_collisions, collect_audio_files, ensure_dir, normalize_extensions
 from sermon_transcribe.transcription import build_config, build_model, output_paths, transcribe_file
 
 
@@ -112,14 +112,19 @@ def main() -> None:
 
     input_path = Path(args.input).expanduser()
     output_dir = Path(args.output).expanduser()
-    ensure_dir(output_dir)
-
     extensions = normalize_extensions(args.extensions)
     audio_files = collect_audio_files(input_path, args.recursive, extensions)
 
     if not audio_files:
         print("No audio files found.", file=sys.stderr)
         sys.exit(1)
+
+    planned = [(path, output_paths(output_dir, path.stem, args.raw_suffix)) for path in audio_files]
+    try:
+        check_output_collisions((source, target) for source, outputs in planned for target in outputs)
+    except ValueError as exc:
+        parser.error(str(exc))
+    ensure_dir(output_dir)
 
     config = build_config(
         model=args.model,
@@ -142,13 +147,8 @@ def main() -> None:
     print("Model loaded. Starting transcription...", flush=True)
 
     failures = 0
-    for idx, audio_path in enumerate(audio_files, start=1):
+    for idx, (audio_path, (text_path, json_path)) in enumerate(planned, start=1):
         print(f"[{idx}/{len(audio_files)}] Transcribing {audio_path}", flush=True)
-        text_path, json_path = output_paths(
-            output_dir=output_dir,
-            base_name=audio_path.stem,
-            raw_suffix=args.raw_suffix,
-        )
         if args.skip_existing and not args.reprocess and (
             text_path.exists() or json_path.exists()
         ):

@@ -651,6 +651,8 @@
         try { sessionStorage.setItem(libraryKey, JSON.stringify(libraryState)); } catch {}
     }
     const maxBulkDownloadJobs = {{ max_bulk_download_jobs | tojson }};
+    const maxTranscriptUploadBytes = {{ max_transcript_upload_bytes | tojson }};
+    const transcriptUploadLimit = `${maxTranscriptUploadBytes / 1024 ** 2} MiB`;
     const deletedJobIds = new Set();
     let deletingJobs = false;
     let uploadMode = 'audio'; // 'audio' or 'transcript'
@@ -1071,7 +1073,8 @@
                 return;
             }
             fileInput.accept = mode === 'audio' ? 'audio/*,.wav,.mp3,.flac,.m4a,.aac' : '.txt';
-            uploadHint.textContent = mode === 'audio' ? 'WAV, MP3, FLAC, M4A, AAC — up to 4GB per file' : 'Plain text (.txt) files';
+            uploadHint.textContent = mode === 'audio' ? 'WAV, MP3, FLAC, M4A, AAC — up to 4GB per file'
+                : `Plain text (.txt) files up to ${transcriptUploadLimit} each`;
             resetUpload();
             updateUploadOptions();
         });
@@ -1113,12 +1116,13 @@
     // File selection
     function chooseRecordings(files) {
         if (isUploading || !files.length) return;
-        const limit = 4 * 1024 ** 3;
+        const limit = uploadMode === 'audio' ? 4 * 1024 ** 3 : maxTranscriptUploadBytes;
+        const limitLabel = uploadMode === 'audio' ? '4 GB' : transcriptUploadLimit;
         selectedFiles = [...files].filter(file =>
             (uploadMode === 'audio' || /\.txt$/i.test(file.name)) && file.size > 0 && file.size <= limit);
         const rejected = files.length - selectedFiles.length;
         intakeStatus.textContent = rejected
-            ? `${rejected} file${rejected === 1 ? '' : 's'} excluded. Choose supported, non-empty files up to 4 GB.` : '';
+            ? `${rejected} file${rejected === 1 ? '' : 's'} excluded. Choose supported, non-empty files up to ${limitLabel}.` : '';
         updateFileSelection();
     }
 

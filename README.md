@@ -53,6 +53,8 @@ Use **Reprocess** in the job actions menu to retranscribe the audio, clean and s
 
 Open **Add recording** on **Recent sermons**. Choose an audio file, transcript file, or server folder, then check the expected outputs and deliveries before queueing. For audio, choose **Transcript only** or **Transcript and summary** and select M4A and FLAC independently. Open a sermon to review its **Overview**, **Transcript**, **Files**, or **Delivery**.
 
+Transcript uploads accept UTF-8 text files up to 8 MiB each. Audio uploads support up to 4 GiB per recording.
+
 Under **Recent sermons**, tick the completed sermons you want to delete and choose **Delete selected**. **Select all visible completed jobs** selects the current search and filter results. Selections are kept when you change filters. Confirming deletion removes each job's uploaded or imported files and its outputs from the server.
 
 Use **Download all** on a completed job to save its output files as a ZIP. To download several sermons in one ZIP, tick up to 10 completed jobs and choose **Download selected**. Each sermon has its own folder inside the archive.
@@ -86,6 +88,8 @@ Folder jobs appear under **Recent sermons** with the same **⋮** menu as upload
 ## Configuration
 
 ### Environment Variables (.env)
+
+Set both `AUTH_USERNAME` and `AUTH_PASSWORD` for authenticated access. Leave both empty only for local open access. The web app refuses to start if only one is set.
 
 ```bash
 # Authentication (REQUIRED for public deployment)
@@ -178,6 +182,8 @@ Enable manifest generation and choose an object key such as `sermons/manifest.js
 ## Command Line Usage
 
 ### Local Transcription
+
+The transcription, cleanup, and conversion commands reject batches that would write more than one result to the same path. Run conflicting inputs in separate batches with separate output directories.
 
 Run the CLI directly from source:
 

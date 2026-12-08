@@ -1,5 +1,6 @@
 import json
 import math
+import runpy
 import shutil
 import struct
 import time
@@ -88,6 +89,41 @@ class WebDistributionTests(unittest.TestCase):
         return self.client.post("/upload", data={
             "audio": (BytesIO(self.recording()), "2026-12-06 sermon.wav"), **options,
         })
+
+    def test_startup_rejects_partial_authentication(self):
+        for username, password in (("tester", ""), ("", "test-password")):
+            with self.subTest(username_configured=bool(username)), patch.dict(webapp.os.environ, {
+                "AUTH_USERNAME": username, "AUTH_PASSWORD": password,
+            }):
+                with self.assertRaisesRegex(RuntimeError, "Set both AUTH_USERNAME and AUTH_PASSWORD"):
+                    runpy.run_path(webapp.__file__)
+
+    def test_transcript_upload_rejects_oversized_file_and_request(self):
+        limit = webapp.MAX_TRANSCRIPT_UPLOAD_BYTES
+        request_limit = limit + webapp.TRANSCRIPT_FORM_OVERHEAD_BYTES
+        for reason, data in (
+            ("file", {"transcript": (BytesIO(b"x" * (limit + 1)), "2026-12-06 sermon.txt")}),
+            ("request", {
+                "transcript": (BytesIO(b"short transcript"), "2026-12-06 sermon.txt"),
+                "extra": (BytesIO(b"x" * request_limit), "extra.txt"),
+            }),
+        ):
+            with self.subTest(reason=reason):
+                result = self.client.post("/upload-transcript", data=data)
+                self.assertEqual(result.status_code, 413)
+                self.assertIn("8 MiB", result.json["error"])
+                self.assertFalse(self.jobs)
+                self.assertEqual(list(self.worker.output_root.iterdir()), [])
+
+    def test_transcript_upload_accepts_file_at_limit(self):
+        limit = webapp.MAX_TRANSCRIPT_UPLOAD_BYTES
+        result = self.client.post("/upload-transcript", data={
+            "transcript": (BytesIO(b"x" * limit), "2026-12-06 sermon.txt"),
+        })
+        self.assertEqual(result.status_code, 200)
+        job = self.jobs[result.json["job_id"]]
+        self.assertEqual(job["size_bytes"], limit)
+        self.assertEqual(job["status"], "completed")
 
     def test_standalone_wav_upload_downloads_and_legacy_restore(self):
         with patch.object(webapp, "transcribe_file", side_effect=self.fake_transcribe) as transcribe:

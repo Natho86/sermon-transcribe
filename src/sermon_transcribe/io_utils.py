@@ -27,6 +27,19 @@ def ensure_dir(path: Path) -> None:
     path.mkdir(parents=True, exist_ok=True)
 
 
+def check_output_collisions(outputs: Iterable[tuple[Path, Path]]) -> None:
+    """Validate all source and destination pairs before a batch writes anything."""
+    owners: dict[Path, Path] = {}
+    for source, target in outputs:
+        resolved = target.resolve()
+        if resolved in owners:
+            other = owners[resolved]
+            if other == source:
+                raise ValueError(f"Multiple outputs for {source} use {target}. Choose distinct output suffixes.")
+            raise ValueError(f"{source} and {other} both use {target}. Process them into separate output directories.")
+        owners[resolved] = source
+
+
 def unique_path(base_path: Path) -> Path:
     if not base_path.exists():
         return base_path
