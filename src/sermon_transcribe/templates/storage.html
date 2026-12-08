@@ -3,7 +3,11 @@
 {% block head %}<link rel="stylesheet" href="{{ url_for('static', filename='css/storage.css') }}">{% endblock %}
 {% block content %}
 <main class="st-page st-page-narrow st-storage" data-storage-csrf="{{ csrf }}">
-    <h1>Storage</h1>
+    <h1>Settings</h1>
+    <nav class="st-page-tabs st-settings-tabs" aria-label="Settings sections">
+        <a href="{{ url_for('settings') }}" {% if active_page == 'settings' %}aria-current="page"{% endif %}>AI providers</a>
+        <a href="{{ url_for('storage.storage_page') }}" {% if active_page == 'storage' %}aria-current="page"{% endif %}>Storage destinations</a>
+    </nav>
     {% if unavailable %}
     <p>Set AUTH_USERNAME and AUTH_PASSWORD in the deployment configuration to use storage integrations.</p>
     {% else %}
@@ -39,6 +43,7 @@
                 <label>Upload attempts <input class="st-input" type="number" min="1" max="6" required name="{{ name }}.attempts" value="{{ config.attempts }}"></label>
                 <label><input type="checkbox" name="{{ name }}.verify" {{ 'checked' if config.verify }}> Verify uploads after writing</label>
             </div>
+            <p class="st-destination-example"><strong>Example destination</strong> <code data-path-example></code></p>
             <div class="st-storage-actions">
                 <button class="st-btn st-btn-primary" type="submit">Save {{ 'Google Drive' if name == 'drive' else 'R2' }} settings</button>
                 <button class="st-btn st-btn-secondary" type="button" data-test-provider="{{ name }}">Test saved connection</button>

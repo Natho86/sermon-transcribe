@@ -11,7 +11,7 @@ from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from hmac import compare_digest
 
-from flask import Blueprint, abort, jsonify, render_template, request, session
+from flask import Blueprint, abort, jsonify, redirect, render_template, request, session, url_for
 from flask_login import login_required
 
 from sermon_transcribe.distribution import (
@@ -312,6 +312,11 @@ def active_distribution(job):
     return any(stage["status"] in ACTIVE for stage in job.get("distribution", {}).values())
 
 
+def delivery_date_locked(job):
+    return any(entry.get("attempts") for stage in job.get("distribution", {}).values()
+               for entry in stage.get("files", {}).values())
+
+
 def register_storage(app, get_worker, authenticated):
     def worker():
         if not authenticated():
@@ -339,14 +344,7 @@ def register_storage(app, get_worker, authenticated):
     @blueprint.get("/storage/jobs/<job_id>")
     @login_required
     def storage_job(job_id):
-        service = worker()
-        with service.lock:
-            job = service.jobs.get(job_id)
-            if not job:
-                abort(404)
-            return render_template("distribution_job.html", active_page="storage", job=job,
-                                   providers=PROVIDERS, settings=service.settings(), active=active_distribution(job),
-                                   csrf=session.setdefault("storage_csrf", secrets.token_urlsafe(32)))
+        return redirect(url_for("sermon_detail", job_id=job_id, tab="delivery", provider=request.args.get("provider")))
 
     @blueprint.post("/api/storage/settings")
     @blueprint.post("/api/storage/settings/<group>")
@@ -412,9 +410,7 @@ def register_storage(app, get_worker, authenticated):
                 recorded = sermon_date(raw_date, job["filename"])
             except ValueError as exc:
                 return jsonify(error=str(exc)), 400
-            if recorded != job.get("sermon_date") and any(
-                file.get("attempts") for result in job.get("distribution", {}).values() for file in result["files"].values()
-            ):
+            if recorded != job.get("sermon_date") and delivery_date_locked(job):
                 return jsonify(error="The date is locked after an upload attempt, which may have committed remotely."), 409
             job["sermon_date"] = recorded
             service.queue_provider(job, provider, settings)

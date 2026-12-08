@@ -17,21 +17,19 @@
             <div class="st-wordmark">Sermon Transcribe</div>
         </div>
         <nav class="st-nav">
-            <a href="{{ url_for('index') }}" class="{{ 'active' if active_page == 'dashboard' else '' }}">Dashboard</a>
-            <a href="{{ url_for('settings') }}" class="{{ 'active' if active_page == 'settings' else '' }}">Settings</a>
-            <a href="{{ url_for('storage.storage_page') }}" class="{{ 'active' if active_page == 'storage' else '' }}">Storage</a>
+            <a href="{{ url_for('index') }}" class="{{ 'active' if active_page == 'dashboard' else '' }}">Sermons</a>
+            <a href="{{ url_for('settings') }}" class="{{ 'active' if active_page in ('settings', 'storage') else '' }}">Settings</a>
             <div id="connectionStatus" class="st-status-pill offline">
                 <div class="dot"></div>
-                <span>Connecting…</span>
+                <span>Live updates connecting…</span>
             </div>
             <a href="{{ url_for('logout') }}" class="st-logout">Log out</a>
         </nav>
         <button type="button" class="st-menu-btn" id="navToggle" aria-label="Toggle navigation menu" aria-expanded="false">☰</button>
     </div>
     <div class="st-mobile-nav" id="mobileNav">
-        <a href="{{ url_for('index') }}" class="{{ 'active' if active_page == 'dashboard' else '' }}">Dashboard</a>
-        <a href="{{ url_for('settings') }}" class="{{ 'active' if active_page == 'settings' else '' }}">Settings</a>
-        <a href="{{ url_for('storage.storage_page') }}" class="{{ 'active' if active_page == 'storage' else '' }}">Storage</a>
+        <a href="{{ url_for('index') }}" class="{{ 'active' if active_page == 'dashboard' else '' }}">Sermons</a>
+        <a href="{{ url_for('settings') }}" class="{{ 'active' if active_page in ('settings', 'storage') else '' }}">Settings</a>
         <a href="{{ url_for('logout') }}">Log out</a>
     </div>
 
@@ -51,16 +49,20 @@
 
         (function () {
             var connectionStatus = document.getElementById('connectionStatus');
-            if (!connectionStatus || typeof io === 'undefined') return;
+            if (!connectionStatus) return;
+            if (typeof io === 'undefined') {
+                connectionStatus.querySelector('span').textContent = 'Live updates unavailable';
+                return;
+            }
             var socket = window.socket || io();
             window.socket = socket;
             socket.on('connect', function () {
                 connectionStatus.classList.remove('offline');
-                connectionStatus.querySelector('span').textContent = 'Connected';
+                connectionStatus.querySelector('span').textContent = 'Live updates connected';
             });
             socket.on('disconnect', function () {
                 connectionStatus.classList.add('offline');
-                connectionStatus.querySelector('span').textContent = 'Disconnected';
+                connectionStatus.querySelector('span').textContent = 'Live updates disconnected';
             });
         })();
     </script>

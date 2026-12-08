@@ -14,7 +14,7 @@ from tempfile import TemporaryDirectory, TemporaryFile
 from typing import Dict, Optional
 from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
-from flask import Flask, jsonify, render_template, request, send_file, redirect, url_for, session
+from flask import Flask, abort, jsonify, render_template, request, send_file, redirect, url_for, session
 from flask_socketio import SocketIO, emit
 from flask_login import LoginManager, UserMixin, login_user, logout_user, login_required, current_user
 from werkzeug.security import generate_password_hash, check_password_hash
@@ -34,10 +34,14 @@ from sermon_transcribe.cleanup import (
 )
 from sermon_transcribe.distribution import managed_directory
 from sermon_transcribe.distribution_web import (
-    DistributionWorker, active_distribution, local_files_unavailable, register_storage,
+    DistributionWorker, active_distribution, delivery_date_locked, local_files_unavailable, register_storage,
 )
 from sermon_transcribe.job_store import JobStore
+from sermon_transcribe.storage_config import DEFAULTS as STORAGE_DEFAULTS
+from sermon_transcribe.storage_config import PROVIDERS as STORAGE_PROVIDERS
 from sermon_transcribe.storage_config import component, sermon_date
+from sermon_transcribe.sermon_views import ARTIFACT_LABELS, preview_recording, sermon_metadata, sermon_status, summary_sections
+from sermon_transcribe.storage_providers import content_type
 from sermon_transcribe.folder_jobs import FolderJob, file_version, resolve_folder, scan_folder
 from sermon_transcribe.io_utils import ensure_dir
 from sermon_transcribe.settings import (
@@ -134,9 +138,16 @@ def persist_job(job):
         distribution_worker.save_job(job)
 
 
-def public_job(job):
+def storage_settings():
+    return distribution_worker.settings() if distribution_worker and users else STORAGE_DEFAULTS
+
+
+def public_job(job, configured=None):
     public = {key: value for key, value in job.items()
               if not key.endswith("_path") and key not in {"distribution", "distribution_history"}}
+    public.update(sermon_metadata(job))
+    status_job = job if users else {**job, "distribution": {}}
+    public.update(sermon_status(status_job, configured if configured is not None else storage_settings()))
     public["local_files_unavailable"] = local_files_unavailable(job)
     if users:
         public["distribution"] = {
@@ -696,6 +707,8 @@ def index():
         "index.html", folder_processing_enabled=bool(app.config["SERMON_FOLDER_ROOT"]),
         max_bulk_download_jobs=MAX_BULK_DOWNLOAD_JOBS,
         storage_available=bool(users),
+        configured_providers=[key for key, value in storage_settings().items()
+                              if key in STORAGE_PROVIDERS and value["enabled"]],
     ))
     # Prevent browser caching to ensure users always get latest version
     response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate, max-age=0"
@@ -891,6 +904,95 @@ def api_verify_key_raw():
     return jsonify(result)
 
 
+def sermon_files(job):
+    if local_files_unavailable(job):
+        return {}
+    result = {}
+    for kind in ("original", "m4a", "flac", "text", "raw", "json", "summary"):
+        value = job.get("raw_text_path" if kind == "raw" else kind + "_path")
+        path = find_original_audio(job["job_id"]) if kind == "original" else Path(value) if value else None
+        if path and path.is_file() and not path.is_symlink() and (kind != "raw" or value != job.get("text_path")):
+            result[kind] = path
+    return result
+
+
+def preview_text(path):
+    try:
+        with path.open(encoding="utf-8") as stream:
+            text = stream.read(1_000_001)
+        return text[:1_000_000], len(text) > 1_000_000
+    except (OSError, UnicodeError):
+        return "", False
+
+
+@app.get("/sermons/<job_id>")
+@login_required
+def sermon_detail(job_id):
+    with jobs_lock:
+        job = jobs.get(job_id)
+        if not job:
+            abort(404)
+        job = dict(job)
+        configured = storage_settings()
+    tab = request.args.get("tab", "overview")
+    if tab not in {"overview", "transcript", "files", "delivery"}:
+        abort(404)
+    if not users:
+        job.pop("distribution", None)
+    activity = sermon_status(job, configured)
+    providers = {name: STORAGE_PROVIDERS[name] for name in activity["delivery"]}
+    provider = request.args.get("provider")
+    if provider not in providers:
+        provider = activity["affected_provider"] or next(iter(providers), None)
+    files = sermon_files(job)
+    version = "raw" if request.args.get("version") == "raw" and "raw" in files else "text"
+    transcript, truncated = preview_text(files[version]) if tab == "transcript" and version in files else ("", False)
+    summary = summary_sections(preview_text(files["summary"])[0]) if tab == "overview" and "summary" in files else []
+    return render_template(
+        "distribution_job.html", active_page="dashboard", job=job, metadata=sermon_metadata(job),
+        activity=activity, tab=tab, provider=provider, providers=providers, settings=configured,
+        active=active_distribution(job), csrf=session.setdefault("storage_csrf", secrets.token_urlsafe(32)),
+        files=files, labels=ARTIFACT_LABELS, summary=summary, transcript=transcript,
+        truncated=truncated, version=version, has_zip=bool(set(files) - {"original", "raw"}),
+        date_locked=delivery_date_locked(job),
+    )
+
+
+@app.post("/api/intake/preview")
+@login_required
+def intake_preview():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or data.get("mode") not in ("audio", "transcript", "folder"):
+        return jsonify(error="Select a recording source."), 400
+    options = data.get("options")
+    files = data.get("files")
+    if (not isinstance(options, dict) or not isinstance(files, list) or len(files) > 200
+            or any(type(options.get(key)) is not bool for key in ("cleanup", "convert_m4a", "convert_flac"))):
+        return jsonify(error="Invalid preview options."), 400
+    mode = data["mode"]
+    action = data.get("action", "")
+    settings = storage_settings()
+    has_ai = bool(get_active_provider())
+    try:
+        results = []
+        for item in files:
+            if not isinstance(item, dict):
+                raise ValueError("Invalid preview recording.")
+            filename = component(item.get("name"))
+            recorded = validated_recording_date(item.get("date", ""), filename)
+            original = item.get("original", "")
+            if original:
+                component(original)
+            safe = filename
+            if mode != "folder":
+                safe = secure_filename(filename) or ("audio.wav" if mode == "audio" else "transcript.txt")
+            results.append(preview_recording(safe, mode, action, options, settings, has_ai,
+                                             recorded=recorded, original=original))
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    return jsonify(recordings=results, ai_available=has_ai)
+
+
 @app.route("/review/<job_id>")
 @login_required
 def review(job_id: str):
@@ -1039,18 +1141,10 @@ def stream_audio(job_id: str):
     if not job:
         return "Job not found", 404
 
-    # Find audio file in uploads directory
-    upload_dir = app.config["UPLOAD_FOLDER"] / job_id
-    if not upload_dir.exists():
-        return "Audio not found", 404
-
-    # Find WAV file
-    wav_files = list(upload_dir.glob("*.WAV")) + list(upload_dir.glob("*.wav"))
-    if not wav_files:
+    audio_path = find_original_audio(job_id)
+    if audio_path is None:
         return "Audio file not found", 404
-
-    audio_path = wav_files[0]
-    return send_file(str(audio_path), mimetype="audio/wav")
+    return send_file(audio_path, mimetype=content_type(audio_path.name))
 
 
 @app.route("/api/audio/<job_id>/trim", methods=["POST"])
@@ -1818,7 +1912,8 @@ def status(job_id: str):
 def list_jobs():
     """List all jobs."""
     with jobs_lock:
-        job_list = [public_job(job) for job in jobs.values()]
+        configured = storage_settings()
+        job_list = [public_job(job, configured) for job in jobs.values()]
 
     # Sort by creation time, newest first
     job_list.sort(key=lambda x: x.get("created_at", ""), reverse=True)
@@ -1851,6 +1946,8 @@ def list_sermon_folder():
                     "files": [path.name for paths in item.files.values() for path in paths],
                     "has_wav": item.has_wav(),
                     "has_transcript": item.has_source("transcript"),
+                    "transcript_name": item.files["transcript"][0].name if item.has_source("transcript") else "",
+                    "recorded": sermon_metadata({"filename": item.stem})["recorded"],
                 }
                 for item in sermons.values()
             ],
@@ -1941,11 +2038,13 @@ def queue_folder_jobs():
     selected = data.get("sermons")
     relative = data.get("folder")
     cleanup = data.get("cleanup", True)
+    dates = data.get("dates", {})
     if (
         action not in ("full", "transcriptions", "summaries")
         or not isinstance(relative, str) or not isinstance(cleanup, bool)
         or not isinstance(selected, list) or not selected
         or not all(isinstance(name, str) for name in selected)
+        or not isinstance(dates, dict)
     ):
         return jsonify({"error": "Choose a folder, sermons and a bulk action"}), 400
 
@@ -1954,6 +2053,7 @@ def queue_folder_jobs():
         root, folder = configured_folder(relative)
         _, sermons = scan_folder(folder)
         plans = []
+        recorded_dates = {}
         for name in dict.fromkeys(selected):
             sermon = sermons.get(name)
             if sermon is None:
@@ -1976,6 +2076,7 @@ def queue_folder_jobs():
                     versions[path] = version
             key = (folder.relative_to(root) / name).as_posix()
             plans.append(FolderJob(key, audio, transcript, versions))
+            recorded_dates[key] = validated_recording_date(dates.get(name, ""), name)
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
     except FileNotFoundError as exc:
@@ -2005,6 +2106,7 @@ def queue_folder_jobs():
                 "folder_job": True,
                 "folder_key": plan.key,
                 "filename": plan.key,
+                "sermon_date": recorded_dates[plan.key],
                 "convert_m4a": action == "full",
                 "convert_flac": action == "full",
                 "size_bytes": plan.versions[plan.audio or plan.transcript][2],
@@ -2018,7 +2120,7 @@ def queue_folder_jobs():
             }
             jobs[job_id] = job
             persist_job(job)
-            queued.append(job.copy())
+            queued.append(public_job(job))
             batch.append((job_id, plan))
 
     thread = threading.Thread(
@@ -2124,6 +2226,11 @@ def download(job_id: str, file_type: str):
         if local_files_unavailable(job):
             return jsonify({"error": "Local files have expired. Upload the source again to regenerate them."}), 410
         if file_type != "all":
+            if file_type in {"original", "raw"}:
+                path = sermon_files(job).get(file_type)
+                if path:
+                    return send_file(path, as_attachment=True, mimetype=content_type(path.name))
+                return jsonify({"error": "File not found"}), 404
             field = {"text": "text_path", "json": "json_path", "summary": "summary_path",
                      "m4a": "m4a_path", "flac": "flac_path"}.get(file_type)
             if not field or not job.get(field) or not Path(job[field]).is_file():
@@ -2305,6 +2412,8 @@ def load_existing_jobs():
                 except OSError:
                     app.logger.debug("Could not read source size for job %s", job_id)
 
+            if raw_text_path and raw_text_path.exists():
+                job_data["raw_text_path"] = str(raw_text_path.absolute())
             if text_path and text_path.exists():
                 job_data["text_path"] = str(text_path.absolute())
                 job_data["text_url"] = f"/download/{job_id}/text"

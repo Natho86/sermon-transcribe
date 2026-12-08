@@ -68,6 +68,7 @@ class WebDistributionTests(unittest.TestCase):
 
     @staticmethod
     def fake_transcribe(source_path, output_dir, raw_suffix, **unused):
+        output_dir.mkdir(parents=True, exist_ok=True)
         text = output_dir / (source_path.stem + raw_suffix + ".txt")
         segments = output_dir / (source_path.stem + ".json")
         text.write_text("A complete sermon transcript.", encoding="utf-8")
@@ -147,7 +148,7 @@ class WebDistributionTests(unittest.TestCase):
         })
         key = clients["r2"].upload.call_args.args[0]
         self.assertTrue(key.startswith("sermons/2026/12/"))
-        self.assertEqual(self.client.get(f"/storage/jobs/{job_id}").status_code, 200)
+        self.assertEqual(self.client.get(f"/storage/jobs/{job_id}", follow_redirects=True).status_code, 200)
         self.assertEqual(self.client.get("/").status_code, 200)
 
     def test_storage_settings_auth_csrf_and_secret_redaction(self):
@@ -193,6 +194,83 @@ class WebDistributionTests(unittest.TestCase):
         page = self.client.get("/storage").data
         self.assertIn(b"Save Google Drive settings", page)
         self.assertIn(b"Save R2 settings", page)
+
+    def test_intake_preview_and_delivery_review_use_configured_rules(self):
+        settings = deepcopy(DEFAULTS)
+        settings["drive"].update(enabled=True, automatic=True)
+        settings["r2"].update(enabled=True, automatic=True)
+        self.worker.store.put("settings", "storage", settings)
+        filename = "2026-11-29_Matthew-15v21-28_ED.WAV"
+        with patch.object(webapp, "get_active_provider", return_value={"provider": "mock"}):
+            preview = self.client.post("/api/intake/preview", json={
+                "mode": "audio", "files": [{"name": filename}],
+                "options": {"cleanup": True, "convert_m4a": True, "convert_flac": True},
+            })
+        self.assertEqual(preview.status_code, 200)
+        recording = preview.json["recordings"][0]
+        self.assertCountEqual(recording["outputs"], ["Transcript", "Timestamps", "M4A", "FLAC", "Summary"])
+        self.assertEqual(recording["destinations"]["r2"]["files"], ["M4A", "Summary"])
+        self.assertTrue(recording["destinations"]["r2"]["example"].startswith("sermons/2026/11/"))
+        directory = self.worker.output_root / "partial"
+        directory.mkdir()
+        summary_path = directory / "sermon_summary.txt"
+        summary_path.write_text("Summary:\n\nStored summary.\n\nMain Points:\n\n1. A stored point.\n\nBible references:\n\nMatthew 15.", encoding="utf-8")
+        self.jobs["partial"] = {
+            "job_id": "partial", "filename": filename, "status": "completed", "summary_path": str(summary_path),
+            "distribution": {"drive": {"status": "partial", "total_files": 2, "files": {
+                "transcript.txt": {"status": "conflict", "path": "11/transcript.txt", "attempts": 1},
+                "recording.wav": {"status": "skipped", "verified": True},
+            }}},
+        }
+        job = self.client.get("/jobs").json["jobs"][0]
+        self.assertEqual((job["title"], job["speaker"], job["recorded"]), ("Matthew 15:21–28", "ED", "2026-11-29"))
+        self.assertEqual(job["processing_label"], "Processing complete")
+        self.assertTrue(job["needs_attention"])
+        self.assertEqual(job["affected_provider"], "drive")
+        detail = self.client.get("/sermons/partial?tab=delivery&provider=drive").get_data(as_text=True)
+        self.assertIn("1 file needs review", detail)
+        self.assertIn("Retry Google Drive", detail)
+        self.assertIn("Already present · verified", detail)
+        self.assertLess(detail.index("transcript.txt"), detail.index("recording.wav"))
+        with patch.object(webapp, "get_active_provider") as provider:
+            overview = self.client.get("/sermons/partial").get_data(as_text=True)
+            provider.assert_not_called()
+        self.assertIn("Stored summary.", overview)
+        self.assertIn("A stored point.", overview)
+
+    def test_legacy_sermon_appears_without_delivery_history_and_downloads(self):
+        directory = self.worker.output_root / "legacy"
+        directory.mkdir()
+        (directory / "2025-12-25_Christmas-Service.txt").write_text("Stored transcript.", encoding="utf-8")
+        settings = deepcopy(DEFAULTS)
+        settings["drive"]["enabled"] = True
+        self.worker.store.put("settings", "storage", settings)
+        webapp.load_existing_jobs()
+        job = self.client.get("/jobs").json["jobs"][0]
+        self.assertEqual(job["title"], "Christmas Service")
+        self.assertEqual(job["delivery"]["drive"]["status"], "unrecorded")
+        self.assertIn(b"Download ZIP", self.client.get("/sermons/legacy?tab=files").data)
+        with self.client.get("/download/legacy/all") as downloaded:
+            with ZipFile(BytesIO(downloaded.data)) as archive:
+                self.assertEqual(archive.namelist(), ["2025-12-25_Christmas-Service.txt"])
+
+    def test_folder_batch_keeps_recording_dates_and_order(self):
+        stage = self.root / "folder"
+        stage.mkdir()
+        names = ["2026-01-04_First-Service", "2026-01-11_Second-Service"]
+        for name in names:
+            (stage / (name + ".wav")).write_bytes(self.recording())
+        with patch.dict(webapp.app.config, {"SERMON_FOLDER_ROOT": str(stage)}), \
+                patch.object(webapp, "transcribe_file", side_effect=self.fake_transcribe) as transcribe:
+            response = self.client.post("/api/folder-jobs", json={
+                "folder": "", "action": "transcriptions", "cleanup": False, "sermons": names,
+                "dates": {names[0]: "2026-01-03", names[1]: "2026-01-10"},
+            })
+            self.assertEqual(response.status_code, 202)
+            for job in response.json["jobs"]:
+                self.wait_for_processing(job["job_id"])
+        self.assertEqual([job["recorded"] for job in response.json["jobs"]], ["2026-01-03", "2026-01-10"])
+        self.assertEqual([call.kwargs["source_path"].stem for call in transcribe.call_args_list], names)
 
     def test_archive_actions_are_serialised_and_recover_after_restart(self):
         settings = deepcopy(DEFAULTS)

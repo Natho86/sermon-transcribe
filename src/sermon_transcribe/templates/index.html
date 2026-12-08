@@ -2,6 +2,7 @@
 {% set active_page = 'dashboard' %}
 {% block title %}Sermon Transcribe{% endblock %}
 {% block head %}
+<link rel="stylesheet" href="{{ url_for('static', filename='css/library.css') }}">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="format-detection" content="telephone=no">
@@ -157,7 +158,6 @@
     .st-jobs-header {
         display: flex; gap: 12px; align-items: center; justify-content: space-between; margin-bottom: 14px; flex-wrap: wrap;
     }
-    .st-jobs-header h2 { font-size: 16px; font-weight: 700; margin: 0; }
     .st-jobs-controls, .st-jobs-selection { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
     .st-jobs-controls .st-input { width: 180px; }
     .st-jobs-selection label { display: flex; gap: 6px; align-items: center; font-size: 13px; }
@@ -193,8 +193,6 @@
     .st-pill.status-cancelling { background: var(--statusWarnBg); color: var(--statusWarn); }
     .st-pill.status-cancelled { background: var(--surface2); color: var(--textMuted); }
 
-    .st-job-progress-bar { margin-top: 6px; width: 160px; height: 5px; background: var(--surface2); border-radius: 3px; overflow: hidden; }
-    .st-job-progress-fill { height: 100%; background: var(--accent); transition: width 300ms ease; }
     .st-job-message { font-size: 11px; color: var(--textMuted); margin-top: 4px; }
 
     .st-job-actions { display: flex; gap: 8px; align-items: flex-start; flex-wrap: wrap; }
@@ -297,24 +295,32 @@
 </style>
 {% endblock %}
 {% block content %}
-<div class="st-page">
-    <div style="margin-bottom:24px;">
-        <h1>Upload &amp; transcribe</h1>
-        <p class="st-subtitle">Upload a recording and we'll transcribe, clean up, and summarize it.</p>
-    </div>
-
+<main class="st-page st-library">
+    <header class="st-library-heading">
+        <h1>Recent sermons</h1>
+        <button class="st-btn st-btn-primary" id="addRecording" type="button">＋ Add recording</button>
+    </header>
     <div id="systemMessages"></div>
+    <div id="jobList" aria-busy="true"></div>
+</main>
 
-    <div class="st-grid">
+<dialog id="intakeDrawer" class="st-intake-drawer" aria-labelledby="intakeTitle">
+    <header class="st-intake-header">
+        <h2 id="intakeTitle">Add recording</h2>
+        <button type="button" class="st-btn st-btn-secondary" id="closeIntake" aria-label="Close Add recording">×</button>
+    </header>
+    <div class="st-intake-body">
+        <p class="st-label">Source</p>
+        <div class="st-segmented" role="group" aria-label="Recording source">
+            <button type="button" id="audioModeBtn" class="active" aria-pressed="true">Audio file</button>
+            <button type="button" id="transcriptModeBtn" aria-pressed="false">Transcript file</button>
+            <button type="button" id="folderModeBtn" aria-pressed="false">Server folder</button>
+        </div>
+        <div class="st-grid" id="uploadSource">
         <!-- Upload card -->
         <div class="st-card">
-            <div class="st-segmented">
-                <button type="button" id="audioModeBtn" class="active">Audio file</button>
-                <button type="button" id="transcriptModeBtn">Transcript file</button>
-            </div>
-
             <label class="st-dropzone" id="uploadArea">
-                <input type="file" id="fileInput" accept=".wav,.mp3,.flac,.m4a,.aac" multiple>
+                <input type="file" id="fileInput" accept="audio/*,.wav,.mp3,.flac,.m4a,.aac" multiple>
                 <div class="st-dz-title" id="uploadPrompt">Click to browse or drag files here</div>
                 <div class="st-dz-hint" id="uploadHint">WAV, MP3, FLAC, M4A, AAC — up to 4GB per file</div>
                 <div class="st-file-name" id="fileName"></div>
@@ -325,8 +331,6 @@
                 <div id="queueList"></div>
             </div>
 
-            <button class="st-btn st-btn-primary st-upload-btn" id="uploadBtn" disabled>Upload &amp; process files</button>
-            <p class="st-upload-footnote">Files are processed one at a time, in order.</p>
 
             <div class="st-upload-progress" id="uploadProgress">
                 <div class="st-upload-progress-bar">
@@ -338,21 +342,17 @@
 
         <!-- Options card -->
         <div class="st-card st-option-block">
-            <div id="transcriptionOnlyOption">
-                <label class="st-option-row st-option-title">
-                    <input type="checkbox" id="transcriptionOnly">
-                    <span>Transcribe only <span class="st-option-hint">Generate the transcript and timestamps.</span></span>
-                </label>
-            </div>
-            <div class="st-option-row" id="cleanupOption">
+            <fieldset id="transcriptionOnlyOption" class="st-output-options">
+                <legend>Output</legend>
+                <label><input type="radio" name="audioOutput" id="transcriptionOnly"> Transcript only</label>
+                <label><input type="radio" name="audioOutput" id="transcriptSummary" checked> Transcript and summary</label>
+                <small>Transcript and summary includes transcript cleanup.</small>
+            </fieldset>
+            <label class="st-option-row" id="cleanupOption">
                 <input type="checkbox" id="cleanupCheckbox" checked>
-                <div>
-                    <label for="cleanupCheckbox" class="st-option-title" style="cursor:pointer;">Clean &amp; summarize with AI</label>
-                    <div class="st-option-hint">Formats the transcript into readable paragraphs and adds a summary. Requires an API key.</div>
-                </div>
-            </div>
-
-            <div>
+                Clean the transcript and generate a summary
+            </label>
+            <div id="languageField">
                 <label for="languageSelect" class="st-option-title" style="display:block;margin-bottom:8px;cursor:pointer;">Language</label>
                 <select id="languageSelect" class="st-select">
                     <option value="en" selected>English</option>
@@ -476,8 +476,7 @@
     </div>
 
     {% if folder_processing_enabled %}
-    <details class="st-card st-folder-section" id="folderProcessing">
-        <summary><strong>Process a folder</strong></summary>
+    <section class="st-folder-section" id="folderProcessing" hidden aria-label="Server folder">
         <div class="st-folder-controls">
             <button type="button" id="folderUp" class="st-btn st-btn-secondary">Up one folder</button>
             <label for="folderChild">Subfolder</label>
@@ -508,12 +507,18 @@
             </form>
         </div>
         <p id="folderStatus" role="status"></p>
-    </details>
+    </section>
+    {% else %}
+    <section id="folderProcessing" hidden><p>Server folder processing is unavailable. Configure a sermon folder in the deployment settings.</p></section>
     {% endif %}
-
-    <!-- Jobs -->
-    <div id="jobList"></div>
-</div>
+        <div class="st-intake-preview" id="intakePreview" hidden aria-live="polite"></div>
+    </div>
+    <footer class="st-intake-footer">
+        <button type="button" class="st-btn st-btn-primary" id="uploadBtn" disabled>Queue recording</button>
+        <button type="button" class="st-btn st-btn-secondary" id="cancelIntake">Close</button>
+        <p id="intakeStatus" role="status"></p>
+    </footer>
+</dialog>
 
 <!-- Modal for viewing files -->
 <div class="st-modal" id="fileModal">
@@ -594,7 +599,7 @@
         }).catch(err => console.error('Failed to log error:', err));
     });
 
-    const socket = window.socket || io();
+    const socket = window.socket || (typeof io === 'function' ? io() : null);
     window.socket = socket;
     const uploadArea = document.getElementById('uploadArea');
     const fileInput = document.getElementById('fileInput');
@@ -616,7 +621,20 @@
     let selectedFiles = [];
     let jobs = {};
     const selectedJobs = new Set();
-    let jobSort = {key: 'uploaded', direction: 'descending'};
+    const libraryKey = 'sermon-library';
+    let libraryState = {};
+    try { libraryState = JSON.parse(sessionStorage.getItem(libraryKey)) || {}; } catch {}
+    let jobSort = libraryState.sort || {key: 'recorded', direction: 'descending'};
+    let restorePosition = true;
+    if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
+    window.addEventListener('pagehide', () => saveLibraryState());
+    function saveLibraryState() {
+        const search = document.getElementById('jobSearch');
+        if (!search) return;
+        libraryState = {query: search.value, filter: document.getElementById('jobFilter').value,
+            sort: jobSort, scroll: window.scrollY};
+        try { sessionStorage.setItem(libraryKey, JSON.stringify(libraryState)); } catch {}
+    }
     const maxBulkDownloadJobs = {{ max_bulk_download_jobs | tojson }};
     const deletedJobIds = new Set();
     let deletingJobs = false;
@@ -674,10 +692,18 @@
                 data.jobs.forEach(job => {
                     jobs[job.job_id] = job;
                 });
+                jobList.setAttribute('aria-busy', 'false');
                 renderJobs();
                 scheduleFolderJobRefresh();
+                const recovery = new URLSearchParams(location.search).get('reprocess');
+                if (recovery && jobs[recovery]) {
+                    history.replaceState(null, '', location.pathname);
+                    openReprocessDialog(recovery);
+                }
             }
         } catch (error) {
+            jobList.setAttribute('aria-busy', 'false');
+            jobList.textContent = 'Could not load sermons. Reload the page to try again.';
             console.error('Failed to load existing jobs:', error);
         }
     }
@@ -687,13 +713,14 @@
 
     let folderJobTimer = null;
     const storageAvailable = {{ storage_available | tojson }};
+    const configuredProviders = {{ configured_providers | tojson }};
     const recordingDates = new WeakMap();
 
     function scheduleFolderJobRefresh() {
         const hasActiveFolderJobs = Object.values(jobs).some(job =>
             job.folder_job && ['queued', 'processing', 'cancelling'].includes(job.status)
         );
-        if (folderJobTimer !== null || (!hasActiveFolderJobs && !storageAvailable)) return;
+        if (folderJobTimer !== null || (!hasActiveFolderJobs && !storageAvailable && socket?.connected)) return;
 
         folderJobTimer = setTimeout(async () => {
             try {
@@ -703,7 +730,7 @@
                 let changed = false;
                 for (const job of data.jobs) {
                     const previous = jobs[job.job_id];
-                    if ((!storageAvailable && !job.folder_job) ||
+                    if ((!storageAvailable && !job.folder_job && socket?.connected) ||
                         (previous && previous.updated_at === job.updated_at)) continue;
                     jobs[job.job_id] = job;
                     changed = true;
@@ -719,7 +746,7 @@
     }
 
     const folderPanel = document.getElementById('folderProcessing');
-    if (folderPanel) {
+    if (document.getElementById('folderRefresh')) {
         const up = document.getElementById('folderUp');
         const child = document.getElementById('folderChild');
         const rescan = document.getElementById('folderRefresh');
@@ -740,6 +767,7 @@
         function updateFolderSelection() {
             const eligible = checkboxes.filter(({input}) => !input.disabled);
             const selected = eligible.filter(({input}) => input.checked);
+            for (const item of checkboxes) item.dateLabel.hidden = !item.input.checked;
             const hasWavs = selected.length > 0 && selected.every(({sermon}) => sermon.has_wav);
             const hasTranscripts = selected.length > 0 && selected.every(({sermon}) => sermon.has_transcript);
             all.disabled = eligible.length === 0;
@@ -752,6 +780,7 @@
             if (action.selectedOptions[0]?.disabled) action.value = '';
             cleanupOption.hidden = action.value !== 'transcriptions';
             submit.disabled = pending || !action.value;
+            submit.textContent = selected.length > 1 ? `Queue ${selected.length} recordings` : 'Queue recording';
 
             const changes = {
                 full: 'Saves a transcript, timestamps, summary, M4A and FLAC to the job output folder.',
@@ -770,7 +799,18 @@
                 hint = `${selected.length} selected. Choose an action.`;
             }
             actionHint.textContent = hint;
-            return selected.map(({sermon}) => sermon.name);
+            if (uploadMode === 'folder') {
+                const full = action.value === 'full';
+                const options = {cleanup: full || action.value === 'transcriptions' && cleanup.checked,
+                    convert_m4a: full, convert_flac: full};
+                const files = action.value ? selected.map(({sermon, date}) => {
+                    const wav = sermon.files.find(name => /\.wav$/i.test(name));
+                    return {name: action.value === 'summaries' ? sermon.transcript_name : wav,
+                        original: action.value === 'summaries' ? wav : undefined, date: date.value};
+                }) : [];
+                requestIntakePreview('folder', files, options, action.value);
+            }
+            return selected;
         }
 
         function updateFolderControls() {
@@ -806,9 +846,16 @@
                     label.append(input, document.createTextNode(' ' + sermon.name));
                     names.className = 'st-option-hint';
                     names.textContent = sermon.files.join(', ');
-                    item.append(label, names);
+                    const dateLabel = document.createElement('label');
+                    const date = document.createElement('input');
+                    date.type = 'date';
+                    date.value = sermon.recorded || '';
+                    dateLabel.append('Recording date ', date);
+                    dateLabel.hidden = true;
+                    date.addEventListener('change', updateFolderSelection);
+                    item.append(label, names, dateLabel);
                     files.append(item);
-                    return {input, sermon};
+                    return {input, sermon, date, dateLabel};
                 });
                 action.value = '';
                 selection.hidden = checkboxes.length === 0;
@@ -822,9 +869,11 @@
             }
         }
 
-        folderPanel.addEventListener('toggle', () => {
-            if (folderPanel.open && !current) browseFolder('');
-        });
+        document.getElementById('folderModeBtn').addEventListener('click', () => queueMicrotask(() => {
+            if (isUploading || uploadMode !== 'folder') return;
+            if (!current) browseFolder('');
+            else updateFolderSelection();
+        }));
         up.addEventListener('click', () => browseFolder(current.parent));
         rescan.addEventListener('click', () => browseFolder(current?.folder || ''));
         child.addEventListener('change', () => {
@@ -841,12 +890,14 @@
         cleanup.addEventListener('change', updateFolderSelection);
         document.getElementById('folderJobForm').addEventListener('submit', async event => {
             event.preventDefault();
-            const sermons = updateFolderSelection();
+            const selected = updateFolderSelection();
             if (submit.disabled) return;
+            const sermons = selected.map(({sermon}) => sermon.name);
             const only = action.value === 'transcription-only';
             const payload = {
                 folder: current.folder, action: only ? 'transcriptions' : action.value,
                 cleanup: !only && cleanup.checked, sermons,
+                dates: Object.fromEntries(selected.map(({sermon, date}) => [sermon.name, date.value])),
             };
             pending = true;
             status.textContent = '';
@@ -863,6 +914,9 @@
                 renderJobs();
                 scheduleFolderJobRefresh();
                 status.textContent = `Queued ${data.jobs.length} sermon job${data.jobs.length === 1 ? '' : 's'}.`;
+                queuedIds.clear();
+                queuedNotice(data.jobs.map(job => job.job_id));
+                drawer.close();
                 for (const {input} of checkboxes) input.checked = false;
                 action.value = '';
             } catch (error) {
@@ -874,47 +928,146 @@
         });
     }
 
+    const drawer = document.getElementById('intakeDrawer');
+    const openDrawer = document.getElementById('addRecording');
+    const intakePreview = document.getElementById('intakePreview');
+    const intakeStatus = document.getElementById('intakeStatus');
+    const sources = {audio: audioModeBtn, transcript: transcriptModeBtn, folder: document.getElementById('folderModeBtn')};
+    const queuedIds = new Set();
+    let previewTimer;
+    let previewVersion = 0;
+    openDrawer.addEventListener('click', () => {
+        drawer.showModal();
+        document.body.classList.add('st-intake-open');
+        sources[uploadMode].focus({preventScroll: true});
+    });
+    drawer.addEventListener('close', () => {
+        document.body.classList.remove('st-intake-open');
+        openDrawer.focus({preventScroll: true});
+    });
+    for (const id of ['closeIntake', 'cancelIntake']) {
+        document.getElementById(id).addEventListener('click', () => drawer.close());
+    }
+    function queuedNotice(ids) {
+        ids.forEach(id => queuedIds.add(id));
+        if (!queuedIds.size) return;
+        const notice = document.createElement('p');
+        notice.className = 'st-alert st-alert-success';
+        notice.append(`${queuedIds.size} queued · `);
+        const link = document.createElement('a');
+        link.textContent = queuedIds.size === 1 ? 'Open sermon' : 'Show queued sermons';
+        link.href = queuedIds.size === 1 ? '/sermons/' + encodeURIComponent([...queuedIds][0]) : '#jobList';
+        if (queuedIds.size > 1) link.addEventListener('click', () => {
+            document.getElementById('jobSearch').value = '';
+            document.getElementById('jobFilter').value = 'all';
+            document.getElementById('jobSearch').dispatchEvent(new Event('input'));
+            const visible = [...document.querySelectorAll('[data-queued-job]')].find(row => row.getClientRects().length);
+            visible?.scrollIntoView({block: 'center'});
+        });
+        notice.append(link);
+        document.getElementById('queuedRecordings')?.remove();
+        notice.id = 'queuedRecordings';
+        systemMessages.prepend(notice);
+        renderJobs();
+    }
+    function requestIntakePreview(mode, files, options, action = '') {
+        clearTimeout(previewTimer);
+        const version = ++previewVersion;
+        intakePreview.hidden = !files.length;
+        if (!files.length) return;
+        intakePreview.textContent = 'Checking expected outputs…';
+        previewTimer = setTimeout(async () => {
+            try {
+                const response = await fetch('/api/intake/preview', {
+                    method: 'POST', headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({mode, action, files: files.slice(0, 200), options}),
+                });
+                const data = await response.json();
+                if (version !== previewVersion) return;
+                if (!response.ok) throw new Error(data.error);
+                const title = document.createElement('h3');
+                title.textContent = 'Outputs and delivery preview';
+                intakePreview.replaceChildren(title);
+                if (!data.ai_available && (options.cleanup || action === 'summaries')) {
+                    const warning = document.createElement('p');
+                    warning.textContent = 'Configure an AI provider to generate a summary.';
+                    intakePreview.append(warning);
+                }
+                for (const recording of data.recordings) {
+                    const block = document.createElement('div');
+                    const outputs = document.createElement('p');
+                    outputs.textContent = (files.length > 1 ? recording.source + ' · ' : '') + recording.outputs.join(', ');
+                    block.append(outputs);
+                    for (const destination of Object.values(recording.destinations)) {
+                        const line = document.createElement('p');
+                        const target = document.createElement('strong');
+                        target.textContent = destination.label + ' · ';
+                        line.append(target, destination.files.join(', '));
+                        if (destination.example || destination.needs_date) {
+                            const example = document.createElement('small');
+                            example.textContent = destination.example || 'Enter a recording date to resolve the destination.';
+                            line.append(example);
+                        }
+                        block.append(line);
+                    }
+                    if (!Object.keys(recording.destinations).length) block.append('No automatic deliveries for these outputs.');
+                    intakePreview.append(block);
+                }
+                if (files.length > data.recordings.length) intakePreview.append('Showing the first 200 recordings.');
+            } catch (error) {
+                if (version === previewVersion) intakePreview.textContent = error.message || 'Could not preview delivery.';
+            }
+        }, 160);
+    }
+    function uploadOptions() {
+        const audio = uploadMode === 'audio';
+        return {cleanup: audio ? !transcriptionOnly.checked : cleanupCheckbox.checked,
+            convert_m4a: audio && convertM4aCheckbox.checked,
+            convert_flac: audio && convertFlacCheckbox.checked, language: languageSelect.value};
+    }
     function updateUploadOptions() {
         const audio = uploadMode === 'audio';
         document.getElementById('transcriptionOnlyOption').hidden = !audio;
-        document.getElementById('cleanupOption').style.display = audio && transcriptionOnly.checked ? 'none' : '';
-        audioConversionOptions.hidden = !audio || transcriptionOnly.checked;
+        document.getElementById('cleanupOption').style.display = audio ? 'none' : '';
+        document.getElementById('languageField').hidden = !audio;
+        audioConversionOptions.hidden = !audio;
+        if (uploadMode !== 'folder') requestIntakePreview(uploadMode, selectedFiles.map(file => ({
+            name: file.name, date: recordingDates.get(file) || '',
+        })), uploadOptions());
     }
-
-    transcriptionOnly.addEventListener('change', updateUploadOptions);
+    for (const id of ['transcriptionOnly', 'transcriptSummary', 'cleanupCheckbox', 'convertM4aCheckbox', 'convertFlacCheckbox']) {
+        document.getElementById(id).addEventListener('change', updateUploadOptions);
+    }
+    for (const [mode, button] of Object.entries(sources)) {
+        button.addEventListener('click', () => {
+            if (isUploading || uploadMode === mode) return;
+            uploadMode = mode;
+            for (const [key, control] of Object.entries(sources)) {
+                control.classList.toggle('active', key === mode);
+                control.setAttribute('aria-pressed', key === mode);
+            }
+            folderPanel.hidden = mode !== 'folder';
+            document.getElementById('uploadSource').hidden = mode === 'folder';
+            uploadBtn.hidden = mode === 'folder';
+            if (mode === 'folder') {
+                resetUpload();
+                requestIntakePreview(mode, [], {});
+                return;
+            }
+            fileInput.accept = mode === 'audio' ? 'audio/*,.wav,.mp3,.flac,.m4a,.aac' : '.txt';
+            uploadHint.textContent = mode === 'audio' ? 'WAV, MP3, FLAC, M4A, AAC — up to 4GB per file' : 'Plain text (.txt) files';
+            resetUpload();
+            updateUploadOptions();
+        });
+    }
     updateUploadOptions();
-
-    // Mode toggle handlers
-    audioModeBtn.addEventListener('click', () => {
-        if (isUploading) return;
-        uploadMode = 'audio';
-        audioModeBtn.classList.add('active');
-        transcriptModeBtn.classList.remove('active');
-        fileInput.accept = '.wav,.mp3,.flac,.m4a,.aac';
-        uploadPrompt.textContent = 'Click to browse or drag files here';
-        uploadHint.textContent = 'WAV, MP3, FLAC, M4A, AAC — up to 4GB per file';
-        updateUploadOptions();
-        resetUpload();
-    });
-
-    transcriptModeBtn.addEventListener('click', () => {
-        if (isUploading) return;
-        uploadMode = 'transcript';
-        transcriptModeBtn.classList.add('active');
-        audioModeBtn.classList.remove('active');
-        fileInput.accept = '.txt';
-        uploadPrompt.textContent = 'Click to browse or drag files here';
-        uploadHint.textContent = 'Plain text (.txt) files';
-        updateUploadOptions();
-        resetUpload();
-    });
 
     function resetUpload() {
         selectedFiles = [];
         fileInput.value = '';
         fileName.textContent = '';
         uploadBtn.disabled = true;
-        uploadBtn.textContent = 'Upload & process files';
+        uploadBtn.textContent = 'Queue recording';
         fileQueue.style.display = 'none';
         queueList.innerHTML = '';
     }
@@ -929,7 +1082,7 @@
     });
 
     // System messages
-    socket.on('system', (data) => {
+    socket?.on('system', (data) => {
         const msg = document.createElement('div');
         msg.className = 'st-system-message';
         msg.textContent = data.message;
@@ -937,24 +1090,41 @@
     });
 
     // Progress updates
-    socket.on('progress', (data) => {
+    socket?.on('progress', (data) => {
         updateJob(data);
     });
 
     // File selection
-    fileInput.addEventListener('change', (e) => {
-        if (e.target.files.length > 0) {
-            selectedFiles = Array.from(e.target.files);
-            updateFileSelection();
+    function chooseRecordings(files) {
+        if (isUploading || !files.length) return;
+        const limit = 4 * 1024 ** 3;
+        selectedFiles = [...files].filter(file =>
+            (uploadMode === 'audio' || /\.txt$/i.test(file.name)) && file.size > 0 && file.size <= limit);
+        const rejected = files.length - selectedFiles.length;
+        intakeStatus.textContent = rejected
+            ? `${rejected} file${rejected === 1 ? '' : 's'} excluded. Choose supported, non-empty files up to 4 GB.` : '';
+        updateFileSelection();
+    }
+
+    fileInput.addEventListener('change', event => chooseRecordings(event.target.files));
+
+    function inferredDate(filename) {
+        const dates = new Set();
+        for (const match of filename.matchAll(/(?:^|[^0-9])(20[0-9]{2})[-_.]?([0-9]{2})[-_.]?([0-9]{2})(?![0-9])/g)) {
+            const date = match.slice(1).join('-');
+            const value = new Date(date + 'T00:00:00Z');
+            if (!Number.isNaN(value.valueOf()) && value.toISOString().startsWith(date)) dates.add(date);
         }
-    });
+        return dates.size === 1 ? [...dates][0] : '';
+    }
 
     function updateFileSelection() {
         if (selectedFiles.length === 0) {
             fileName.textContent = '';
             uploadBtn.disabled = true;
-            uploadBtn.textContent = 'Upload & process files';
+            uploadBtn.textContent = 'Queue recording';
             fileQueue.style.display = 'none';
+            updateUploadOptions();
             return;
         }
 
@@ -965,10 +1135,9 @@
         }
 
         uploadBtn.disabled = false;
-        uploadBtn.textContent = `Upload ${selectedFiles.length} file${selectedFiles.length > 1 ? 's' : ''}`;
-
-        // Show queue
+        uploadBtn.textContent = selectedFiles.length === 1 ? 'Queue recording' : `Queue ${selectedFiles.length} recordings`;
         displayQueue();
+        updateUploadOptions();
     }
 
     function displayQueue() {
@@ -1000,14 +1169,15 @@
             `;
 
             queueItem.querySelector('.st-queue-filename').textContent = file.name;
-            if (storageAvailable) {
+            {
                 const label = document.createElement('label');
                 label.textContent = 'Recording date (optional) ';
                 const date = document.createElement('input');
                 date.type = 'date';
-                date.value = recordingDates.get(file) || '';
+                date.value = recordingDates.get(file) ?? inferredDate(file.name);
+                recordingDates.set(file, date.value);
                 date.disabled = isUploading;
-                date.addEventListener('input', () => recordingDates.set(file, date.value));
+                date.addEventListener('input', () => { recordingDates.set(file, date.value); updateUploadOptions(); });
                 label.append(date);
                 queueItem.append(label);
             }
@@ -1029,11 +1199,7 @@
         e.preventDefault();
         uploadArea.classList.remove('dragover');
 
-        if (e.dataTransfer.files.length > 0) {
-            selectedFiles = Array.from(e.dataTransfer.files);
-            fileInput.files = e.dataTransfer.files;
-            updateFileSelection();
-        }
+        chooseRecordings(e.dataTransfer.files);
     });
 
     // Upload
@@ -1044,15 +1210,12 @@
             }
 
             uploadBtn.disabled = true;
+            fileInput.disabled = true;
             isUploading = true;
             const audio = uploadMode === 'audio';
-            const only = audio && transcriptionOnly.checked;
-            const options = {
-                cleanup: !only && cleanupCheckbox.checked,
-                convert_m4a: audio && !only && convertM4aCheckbox.checked,
-                convert_flac: audio && !only && convertFlacCheckbox.checked,
-                language: languageSelect.value,
-            };
+            const options = uploadOptions();
+            queuedIds.clear();
+            intakeStatus.textContent = 'Uploading recordings…';
             const files = [...selectedFiles];
 
             // Acquire wake lock to prevent screen sleep during upload (non-blocking)
@@ -1079,6 +1242,7 @@
             console.error('Upload button click error:', error);
             alert(`Upload failed to start: ${error.message}`);
             uploadBtn.disabled = false;
+            fileInput.disabled = false;
             isUploading = false;
         }
     });
@@ -1089,18 +1253,22 @@
         if (!nextItem) {
             // All files processed
             isUploading = false;
+            fileInput.disabled = false;
             releaseWakeLock(); // Release wake lock when all uploads complete
+            const failures = uploadQueue.filter(item => item.status === 'failed' || item.status === 'error').length;
+            intakeStatus.textContent = failures ? `${queuedIds.size} queued · ${failures} could not be uploaded.` :
+                `${queuedIds.size} recording${queuedIds.size === 1 ? '' : 's'} queued.`;
             selectedFiles = [];
             fileInput.value = '';
             fileName.textContent = '';
             uploadBtn.disabled = true;
-            uploadBtn.textContent = 'Upload & process files';
+            uploadBtn.textContent = 'Queue recording';
 
-            // Hide queue after a delay
-            setTimeout(() => {
-                fileQueue.style.display = 'none';
-                queueList.innerHTML = '';
-            }, 3000);
+            requestIntakePreview(uploadMode, [], {});
+            if (!failures) {
+                resetUpload();
+                drawer.close();
+            }
             return;
         }
 
@@ -1179,7 +1347,8 @@
             });
 
             if (!startResponse.ok) {
-                throw new Error('Failed to start transcription');
+                const error = await startResponse.json().catch(() => ({}));
+                throw new Error(error.error || 'Failed to start transcription');
             }
 
             const data = await startResponse.json();
@@ -1187,13 +1356,14 @@
             jobs[data.job_id] = {
                 job_id: data.job_id,
                 filename: file.name,
+                recorded: recordingDates.get(file) || '',
                 size_bytes: file.size,
                 created_at: data.created_at,
                 status: 'queued',
                 progress: 0,
                 message: 'Uploaded successfully'
             };
-            renderJobs();
+            queuedNotice([data.job_id]);
 
             queueItem.classList.remove('uploading');
             queueItem.classList.add('completed');
@@ -1266,13 +1436,14 @@
                     jobs[data.job_id] = {
                         job_id: data.job_id,
                         filename: file.name,
+                        recorded: recordingDates.get(file) || '',
                         size_bytes: file.size,
                         created_at: data.created_at,
                         status: data.status || 'queued',
                         progress: data.status === 'completed' ? 100 : 0,
                         message: 'Uploaded successfully'
                     };
-                    renderJobs();
+                    queuedNotice([data.job_id]);
 
                     queueItem.classList.remove('uploading');
                     queueItem.classList.add('completed');
@@ -1404,7 +1575,9 @@
 
     function updateJob(data) {
         if (deletedJobIds.has(data.job_id)) return;
-        jobs[data.job_id] = { ...jobs[data.job_id], ...data };
+        const previous = jobs[data.job_id];
+        jobs[data.job_id] = { ...previous, ...data };
+        if (data.status && data.status !== previous?.status) delete jobs[data.job_id].processing_label;
         renderJobs();
     }
 
@@ -1418,11 +1591,16 @@
 
     const jobUploadTime = job => Date.parse(job.created_at);
     const jobColumns = [
-        {key: 'file', label: 'File', value: job => job.filename || ''},
-        {key: 'status', label: 'Status', value: job => statusLabel(job.status) || ''},
+        {key: 'file', label: 'Sermon', value: job => job.title || job.filename || ''},
+        {key: 'recorded', label: 'Recorded', value: job => Date.parse(job.recorded)},
+        {key: 'status', label: 'Processing', value: job => statusLabel(job.status) || ''},
         {key: 'size', label: 'Size', value: job => job.size_bytes},
         {key: 'uploaded', label: 'Uploaded', value: jobUploadTime},
     ];
+    const libraryFilters = {all: 'All', progress: 'In progress', attention: 'Needs attention'};
+    const isActive = job => ['queued', 'processing', 'cancelling'].includes(job.status) || job.in_progress;
+    const needsAttention = job => ['failed', 'cancelled'].includes(job.status) || job.needs_attention;
+    const providerNames = {drive: 'Google Drive', r2: 'Cloudflare R2'};
     const jobCollator = new Intl.Collator(undefined, {numeric: true, sensitivity: 'base'});
 
     function compareJobs(value, direction, first, second) {
@@ -1450,17 +1628,17 @@
         for (const id of selectedJobs) {
             if (jobs[id]?.status !== 'completed') selectedJobs.delete(id);
         }
-        if (Object.keys(jobs).length === 0) {
-            jobList.innerHTML = '';
-            return;
-        }
         const search = document.getElementById('jobSearch');
-        const query = search?.value || '';
+        const query = search?.value ?? libraryState.query ?? '';
         const caret = document.activeElement === search && search ? search.selectionStart : null;
         const focusedSort = document.activeElement?.dataset.jobSort;
-        const filter = document.getElementById('jobFilter')?.value || 'all';
+        const filter = document.getElementById('jobFilter')?.value || libraryState.filter || 'all';
+        const destinations = Object.keys(providerNames).filter(name =>
+            configuredProviders.includes(name) || Object.values(jobs).some(job => job.delivery?.[name]));
+        if (!destinations.length) destinations.push('none');
+        const sortColumn = jobColumns.find(column => column.key === jobSort.key) || jobColumns[1];
 
-        const {value} = jobColumns.find(column => column.key === jobSort.key);
+        const {value} = sortColumn;
         const sortedJobs = Object.values(jobs).sort((a, b) =>
             compareJobs(value, jobSort.direction, a, b) ||
             compareJobs(jobUploadTime, 'descending', a, b)
@@ -1469,17 +1647,20 @@
         jobList.innerHTML = `
             <div class="st-jobs-section">
                 <div class="st-jobs-header">
-                    <h2>Jobs</h2>
                     <div class="st-jobs-controls">
-                        <input id="jobSearch" class="st-input" type="text" placeholder="Search files…">
-                        <select id="jobFilter" class="st-select">
-                            <option value="all">All statuses</option>
-                            <option value="queued">Queued</option>
-                            <option value="processing">Processing</option>
-                            <option value="completed">Completed</option>
-                            <option value="failed">Failed</option>
-                            <option value="cancelled">Cancelled</option>
-                        </select>
+                        <label class="st-visually-hidden" for="jobSearch">Search sermons</label>
+                        <input id="jobSearch" class="st-input" type="search" placeholder="Search sermons…">
+                        <input id="jobFilter" type="hidden">
+                        <div class="st-segmented st-library-filters" role="group" aria-label="Filter sermons">
+                            ${Object.entries(libraryFilters).map(([id, text]) => `<button type="button" data-library-filter="${id}">${text}</button>`).join('')}
+                        </div>
+                        <label class="st-library-sort">Sort
+                            <select class="st-select" id="jobSortSelect">
+                                ${jobColumns.map(column => `<option value="${column.key}">${column.label}</option>`).join('')}
+                            </select>
+                        </label>
+                        <button type="button" class="st-btn st-btn-secondary" id="jobSortDirection"
+                            aria-label="Reverse sort direction" title="Reverse sort direction">${jobSort.direction === 'ascending' ? '↑' : '↓'}</button>
                     </div>
                     <div class="st-jobs-selection">
                         <label><input type="checkbox" id="selectVisibleJobs"> Select all visible completed jobs</label>
@@ -1495,7 +1676,8 @@
                             <thead>
                                 <tr>
                                     <th scope="col" aria-label="Select job"></th>
-                                    ${jobColumns.map(jobSortHeader).join('')}
+                                    ${jobColumns.slice(0, 3).map(jobSortHeader).join('')}
+                                    ${destinations.map(name => `<th scope="col">${providerNames[name] || 'Delivery'}</th>`).join('')}
                                     <th scope="col" aria-label="Actions"></th>
                                 </tr>
                             </thead>
@@ -1503,22 +1685,36 @@
                         </table>
                     </div>
                     <div class="st-jobs-mobile" id="jobsMobile"></div>
+                    <p id="emptyLibrary" class="st-library-empty" hidden></p>
                 </div>
             </div>
         `;
         const tbody = document.getElementById('jobsTbody');
         const mobile = document.getElementById('jobsMobile');
         sortedJobs.forEach(job => {
-            tbody.appendChild(createJobRow(job));
-            mobile.appendChild(createJobCard(job));
+            tbody.appendChild(createJobRow(job, destinations));
+            mobile.appendChild(createJobCard(job, destinations));
         });
         setupJobsControls(sortedJobs, query, filter);
+        const sortChooser = document.getElementById('jobSortSelect');
+        sortChooser.value = sortColumn.key;
+        sortChooser.addEventListener('change', () => {
+            jobSort = {key: sortChooser.value,
+                direction: ['uploaded', 'recorded', 'size'].includes(sortChooser.value) ? 'descending' : 'ascending'};
+            renderJobs();
+            document.getElementById('jobSortSelect').focus({preventScroll: true});
+        });
+        document.getElementById('jobSortDirection').addEventListener('click', () => {
+            jobSort = {key: sortColumn.key, direction: jobSort.direction === 'ascending' ? 'descending' : 'ascending'};
+            renderJobs();
+            document.getElementById('jobSortDirection').focus({preventScroll: true});
+        });
         for (const button of jobList.querySelectorAll('[data-job-sort]')) {
             const key = button.dataset.jobSort;
             button.addEventListener('click', () => {
                 const direction = jobSort.key === key
                     ? (jobSort.direction === 'ascending' ? 'descending' : 'ascending')
-                    : (key === 'uploaded' ? 'descending' : 'ascending');
+                    : (['uploaded', 'recorded', 'size'].includes(key) ? 'descending' : 'ascending');
                 jobSort = {key, direction};
                 renderJobs();
             });
@@ -1528,6 +1724,11 @@
             const field = document.getElementById('jobSearch');
             field.focus();
             field.setSelectionRange(caret, caret);
+        }
+        if (restorePosition) {
+            restorePosition = false;
+            const offset = Number(libraryState.scroll) || 0;
+            requestAnimationFrame(() => window.scrollTo(0, offset));
         }
     }
 
@@ -1571,55 +1772,31 @@
         return '';
     }
 
-    function progressMarkup(job, widthPx) {
-        if (job.status !== 'queued' && job.status !== 'processing') {
-            return job.folder_job || job.status === 'failed' ? '<div class="st-job-message"></div>' : '';
-        }
-        return `
-            <div class="st-job-progress-bar" style="width:${widthPx};">
-                <div class="st-job-progress-fill" style="width:${job.progress}%;"></div>
-            </div>
-            <div class="st-job-message"></div>
-        `;
-    }
-
     function jobSizeLabel(job) {
         return Number.isFinite(job.size_bytes) ? formatBytes(job.size_bytes) : '–';
     }
 
-    function createJobRow(job) {
-        const jobEl = document.createElement('tr');
-        jobEl.innerHTML = `
-            <td class="st-job-selection"></td>
-            <td class="st-job-filename"></td>
-            <td>
-                <span class="st-pill status-${job.status}">${storageAvailable && job.status === 'completed' ? 'Processing complete' : statusLabel(job.status)}</span>
-                ${progressMarkup(job, '160px')}
-            </td>
-            <td class="st-job-size">${jobSizeLabel(job)}</td>
-            <td class="st-job-uploaded">${new Date(job.created_at).toLocaleString()}</td>
-            <td style="text-align:right;position:relative;">
-                <div class="st-job-actions" style="justify-content:flex-end;">${jobActionsMarkup(job, 'row-actions')}</div>
-            </td>
+    function createJobRow(job, destinations) {
+        const row = document.createElement('tr');
+        row.innerHTML = `
+            <td class="st-job-selection"></td><td class="st-job-filename"></td>
+            <td class="st-job-recorded"></td><td class="st-job-processing"></td>
+            ${destinations.map(name => `<td data-delivery="${name}"></td>`).join('')}
+            <td class="st-job-actions-cell"><div class="st-job-actions">${jobActionsMarkup(job, 'row-actions')}</div></td>
         `;
-        setJobText(jobEl, job);
-        return jobEl;
+        setJobText(row, job);
+        return row;
     }
 
-    function createJobCard(job) {
-        const card = document.createElement('div');
+    function createJobCard(job, destinations) {
+        const card = document.createElement('article');
         card.className = 'st-job-card';
         card.innerHTML = `
-            <div class="st-job-card-top">
-                <div>
-                    <div class="st-job-filename"></div>
-                    <div class="st-job-card-meta">${jobSizeLabel(job)} · ${new Date(job.created_at).toLocaleString()}</div>
-                </div>
-                <div class="st-job-selection"></div>
-            </div>
-            <div class="st-job-card-status">
-                <span class="st-pill status-${job.status}">${storageAvailable && job.status === 'completed' ? 'Processing complete' : statusLabel(job.status)}</span>
-                ${progressMarkup(job, '100%')}
+            <div class="st-job-card-top"><div class="st-job-filename"></div><div class="st-job-selection"></div></div>
+            <div class="st-job-recorded"></div>
+            <div class="st-job-processing"></div>
+            <div class="st-job-destinations">
+                ${destinations.map(name => `<div><span>${providerNames[name] || 'Delivery'}</span><div data-delivery="${name}"></div></div>`).join('')}
             </div>
             <div class="st-job-card-actions st-job-actions">${jobActionsMarkup(job, 'card-actions')}</div>
         `;
@@ -1627,38 +1804,59 @@
         return card;
     }
 
+    function jobBadge(status, text) {
+        const badge = document.createElement('span');
+        badge.className = 'st-library-badge';
+        badge.dataset.status = status;
+        badge.textContent = text;
+        return badge;
+    }
+
     function setJobText(element, job) {
-        element.querySelector('.st-job-filename').textContent = job.filename || '';
-        const message = element.querySelector('.st-job-message');
-        if (message) message.textContent = job.message || '';
-        if (storageAvailable) {
-            const processingLabels = {audio_conversion: 'Audio', transcription: 'Transcription',
-                transcript_processing: 'Cleanup', summary: 'Summary', validation: 'Output verification'};
-            const stages = Object.entries(job.processing_stages || {}).map(([stage, status]) =>
-                processingLabels[stage] + ' ' + status
-            );
-            const providerLabels = {drive: 'Google Drive', r2: 'R2'};
-            for (const [provider, result] of Object.entries(job.distribution || {})) {
-                stages.push(providerLabels[provider] + ' ' + result.status.replaceAll('_', ' '));
-                if (result.manifest && result.manifest !== 'disabled') stages.push('Manifest ' + result.manifest);
-            }
-            if (job.local_files_unavailable) stages.push('Local files expired');
-            if (stages.length) {
-                const detail = document.createElement('div');
-                detail.className = 'st-job-card-meta';
-                detail.textContent = stages.join(' · ');
-                element.querySelector('.st-pill').after(detail);
-            }
+        const title = document.createElement('a');
+        title.href = '/sermons/' + encodeURIComponent(job.job_id);
+        title.textContent = job.title || job.filename || 'Sermon';
+        title.addEventListener('click', saveLibraryState);
+        const name = element.querySelector('.st-job-filename');
+        name.append(title);
+        const subtitle = document.createElement('small');
+        const upload = Number.isFinite(jobUploadTime(job)) ? new Date(job.created_at).toLocaleDateString() : '';
+        subtitle.textContent = [job.speaker, queuedIds.has(job.job_id) ? 'Just queued' : '',
+            jobSort.key === 'uploaded' && upload ? 'Uploaded ' + upload : '',
+            jobSort.key === 'size' ? jobSizeLabel(job) : ''].filter(Boolean).join(' · ');
+        if (subtitle.textContent) name.append(subtitle);
+        if (queuedIds.has(job.job_id)) element.dataset.queuedJob = '';
+        const recorded = element.querySelector('.st-job-recorded');
+        recorded.textContent = job.recorded_label || job.recorded || '—';
+        if (upload) recorded.title = 'Uploaded ' + upload;
+        const processing = element.querySelector('.st-job-processing');
+        processing.append(jobBadge(job.status, job.processing_label || (job.status === 'completed' ? 'Processing complete' : statusLabel(job.status))));
+        if (job.local_files_unavailable || ['failed', 'processing'].includes(job.status) && job.message) {
+            const note = document.createElement('small');
+            note.textContent = job.local_files_unavailable ? 'Local files expired' : job.message;
+            processing.append(note);
+        }
+        for (const dest of element.querySelectorAll('[data-delivery]')) {
+            const result = job.delivery?.[dest.dataset.delivery];
+            const status = result?.status || 'unrecorded';
+            const labels = {completed: 'Complete', partial: result?.total ? `${result.completed} of ${result.total}` : 'Partial',
+                conflict: 'Conflict', failed: 'Failed', pending: 'Pending', uploading: 'Uploading',
+                verification_pending: 'Verifying', skipped: 'No matching files', unrecorded: 'No delivery record'};
+            dest.append(jobBadge(status, labels[status] || status));
+        }
+        if (job.affected_provider) {
             const link = document.createElement('a');
-            link.textContent = 'Distribution';
-            link.href = '/storage/jobs/' + encodeURIComponent(job.job_id);
-            element.querySelector('.st-job-actions').append(link);
+            link.className = 'st-review-delivery';
+            link.textContent = 'Review delivery';
+            link.href = title.href + '?' + new URLSearchParams({tab: 'delivery', provider: job.affected_provider});
+            link.addEventListener('click', saveLibraryState);
+            element.querySelector('.st-job-actions').prepend(link);
         }
         if (job.status === 'completed' && !job.local_files_unavailable) {
             const checkbox = document.createElement('input');
             checkbox.type = 'checkbox';
             checkbox.dataset.selectJob = job.job_id;
-            checkbox.setAttribute('aria-label', `Select ${job.filename}`);
+            checkbox.setAttribute('aria-label', `Select ${job.title || job.filename}`);
             element.querySelector('.st-job-selection').append(checkbox);
         }
     }
@@ -1676,7 +1874,8 @@
         const checkboxes = jobList.querySelectorAll('[data-select-job]');
         let visibleIds = [];
         searchEl.value = query;
-        filterEl.value = filter;
+        filterEl.value = Object.hasOwn(libraryFilters, filter) ? filter : 'all';
+        const filterButtons = jobList.querySelectorAll('[data-library-filter]');
 
         const updateSelection = () => {
             for (const checkbox of checkboxes) {
@@ -1691,26 +1890,42 @@
             downloadSelected.disabled = deletingJobs || selectedJobs.size === 0 || overDownloadLimit;
             downloadSelected.textContent = selectedJobs.size ? `Download selected (${selectedJobs.size})` : 'Download selected';
             downloadLimit.textContent = overDownloadLimit ? `Select up to ${maxBulkDownloadJobs} jobs per download.` : '';
+            downloadSelected.hidden = deleteSelected.hidden = selectedJobs.size === 0;
             deleteSelected.disabled = deletingJobs || selectedJobs.size === 0;
             deleteSelected.textContent = selectedJobs.size ? `Delete selected (${selectedJobs.size})` : 'Delete selected';
             const hiddenCount = selectedJobs.size - count;
             hiddenSelection.textContent = hiddenCount ? `${hiddenCount} selected outside this filter` : '';
         };
         const applyFilters = () => {
-            const q = searchEl.value.toLowerCase();
+            const q = searchEl.value.trim().toLowerCase();
             const status = filterEl.value;
+            let shown = 0;
             visibleIds = [];
             sortedJobs.forEach((job, idx) => {
-                const matchQ = (job.filename || '').toLowerCase().includes(q);
-                const matchS = status === 'all' || job.status === status;
+                const matchQ = [job.filename, job.original_filename, job.title, job.speaker, job.recorded_label]
+                    .some(value => value?.toLowerCase().includes(q));
+                const matchS = status === 'progress' ? isActive(job) : status === 'attention' ? needsAttention(job) : true;
                 const visible = matchQ && matchS;
-                rows[idx].style.display = cards[idx].style.display = visible ? '' : 'none';
-                if (visible && job.status === 'completed') visibleIds.push(job.job_id);
+                rows[idx].hidden = cards[idx].hidden = !visible;
+                if (visible) shown++;
+                if (visible && job.status === 'completed' && !job.local_files_unavailable) visibleIds.push(job.job_id);
             });
+            for (const button of filterButtons) {
+                const active = button.dataset.libraryFilter === status;
+                button.classList.toggle('active', active);
+                button.setAttribute('aria-pressed', active);
+            }
+            const empty = document.getElementById('emptyLibrary');
+            empty.hidden = shown > 0;
+            empty.textContent = sortedJobs.length ? 'No sermons match these filters.' : 'No sermons yet. Add a recording to start.';
             updateSelection();
         };
-        searchEl.addEventListener('input', applyFilters);
-        filterEl.addEventListener('change', applyFilters);
+        searchEl.addEventListener('input', () => { applyFilters(); saveLibraryState(); });
+        for (const button of filterButtons) button.addEventListener('click', () => {
+            filterEl.value = button.dataset.libraryFilter;
+            applyFilters();
+            saveLibraryState();
+        });
         selectAll.addEventListener('change', () => {
             for (const id of visibleIds) {
                 if (selectAll.checked) selectedJobs.add(id);

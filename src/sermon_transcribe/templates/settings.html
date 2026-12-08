@@ -2,6 +2,7 @@
 {% set active_page = 'settings' %}
 {% block title %}Settings - Sermon Transcribe{% endblock %}
 {% block head %}
+<link rel="stylesheet" href="{{ url_for('static', filename='css/storage.css') }}">
 <style>
     .st-section { margin-bottom: 20px; }
     .st-section-desc { font-size: 13px; color: var(--textMuted); margin: 0 0 16px; line-height: 1.6; }
@@ -129,7 +130,10 @@
 {% block content %}
 <div class="st-page st-page-narrow">
     <h1>Settings</h1>
-    <p class="st-subtitle">Manage AI providers for transcript cleanup and summarization.</p>
+    <nav class="st-page-tabs st-settings-tabs" aria-label="Settings sections">
+        <a href="{{ url_for('settings') }}" {% if active_page == 'settings' %}aria-current="page"{% endif %}>AI providers</a>
+        <a href="{{ url_for('storage.storage_page') }}" {% if active_page == 'storage' %}aria-current="page"{% endif %}>Storage destinations</a>
+    </nav>
 
     <div class="st-card st-section" style="margin-top:24px;">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
@@ -142,7 +146,7 @@
         <div id="envNotice" class="st-env-notice" style="display:none;">
             <span class="st-env-icon">🔑</span>
             <div>
-                <strong>Environment key configured</strong> &mdash;
+                <strong id="envNoticeTitle">Anthropic environment fallback</strong> &mdash;
                 An <code>ANTHROPIC_API_KEY</code> is set via environment variable and will be used as
                 a fallback when no provider below is enabled.
             </div>
@@ -249,6 +253,8 @@
             keysData = data.keys || [];
             document.getElementById('envNotice').style.display =
                 data.env_key_configured ? 'flex' : 'none';
+            document.getElementById('envNoticeTitle').textContent = keysData.some(key => key.enabled)
+                ? 'Anthropic fallback available' : 'Anthropic environment fallback is active';
             renderKeys();
         } catch {
             document.getElementById('keyList').innerHTML =

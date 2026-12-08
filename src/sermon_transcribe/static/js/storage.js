@@ -42,7 +42,9 @@
     }
     if (storage.querySelector('[data-active-distribution]')) {
         setInterval(() => {
-            if (!storage.querySelector('.st-transfer-details[open]')) window.location.reload();
+            const reviewing = storage.querySelector('.st-transfer-details[open], .st-delivery-success[open]');
+            const playing = storage.querySelector('audio')?.paused === false;
+            if (!reviewing && !playing && document.activeElement?.id !== 'recording-date') window.location.reload();
         }, 4000);
     }
 
@@ -65,6 +67,18 @@
         const message = form.querySelector('[data-settings-message]');
         const save = form.querySelector('[type="submit"]');
         const test = form.querySelector('[data-test-provider]');
+        const example = form.querySelector('[data-path-example]');
+        if (example) {
+            const showExample = () => {
+                const config = formSettings(form);
+                const folder = config.directory.replaceAll('{year}', '2026')
+                    .replaceAll('{month}', '12').replaceAll('{day}', '06').replace(/\/+$/, '');
+                const segments = [config.prefix, folder].filter(Boolean);
+                example.textContent = (group === 'drive' ? ['Selected folder', ...segments] : [...segments, 'recording.m4a']).join('/');
+            };
+            form.addEventListener('input', showExample);
+            showExample();
+        }
         let saved = JSON.stringify(formSettings(form));
         form.addEventListener('submit', event => {
             event.preventDefault();

@@ -1,0 +1,85 @@
+.st-page.st-library { max-width: 1380px; }
+.st-library-heading, .st-intake-header {
+    display: flex; justify-content: space-between; align-items: center; gap: .75rem;
+}
+.st-library-heading h1 { font-size: clamp(1.6rem, 4vw, 2.7rem); margin: 0; }
+.st-library-heading .st-btn { white-space: nowrap; font-size: .95rem; }
+.st-library .st-jobs-section { margin-top: 1.5rem; }
+.st-library .st-jobs-header { align-items: center; padding: 0 0 .75rem; }
+.st-library .st-jobs-controls { display: flex; flex: 1 1 44rem; flex-direction: row; align-items: center; gap: .75rem; }
+.st-library .st-jobs-controls .st-input { width: min(100%, 22rem); min-width: 12rem; font-size: .9375rem; }
+.st-library .st-library-filters { flex: 0 1 auto; margin: 0; }
+.st-library .st-library-filters button { flex: 0 0 auto; padding-inline: .8rem; white-space: nowrap; }
+.st-library .st-library-filters button.active,
+.st-intake-drawer .st-segmented button.active { color: white; background: var(--accent); }
+.st-library-sort { display: flex; align-items: center; gap: .35rem; font-size: .8125rem; }
+.st-library .st-library-sort select { width: auto; }
+.st-library .st-jobs-table th { background: var(--surface2); }
+.st-library .st-jobs-table td { vertical-align: middle; padding: .95rem .65rem; }
+.st-library .st-jobs-table th:first-child { width: 2rem; }
+.st-library .st-job-filename { min-width: 0; overflow-wrap: anywhere; }
+.st-library .st-job-filename a { font-weight: 700; font-size: 1rem; text-decoration: none; }
+.st-library a:hover { text-decoration: underline; }
+.st-library .st-job-filename small, .st-job-processing small { display: block; margin-top: .25rem; color: var(--textMuted); }
+.st-job-processing small { max-width: 14rem; overflow-wrap: anywhere; }
+.st-job-recorded { white-space: nowrap; color: var(--text2); }
+.st-library .st-job-actions-cell { position: relative; }
+.st-library .st-job-actions { align-items: center; }
+.st-library .st-review-delivery { font-weight: 700; font-size: .875rem; color: var(--accentHover); }
+.st-library-badge {
+    display: inline-block; background: var(--surface2); color: var(--text2);
+    border-radius: .5rem; padding: .3rem .55rem;
+    font-size: .8125rem; font-weight: 650; line-height: 1.3;
+}
+.st-library-badge[data-status="completed"] { background: var(--statusOkBg); color: var(--statusOk); }
+.st-library-badge:is([data-status="failed"], [data-status="partial"], [data-status="conflict"], [data-status="cancelled"]) { background: var(--statusWarnBg); color: #78350f; }
+.st-library-badge:is([data-status="queued"], [data-status="processing"], [data-status="uploading"], [data-status="pending"], [data-status="verification_pending"]) { background: var(--statusInfoBg); color: var(--statusInfo); }
+.st-library-empty { padding: 1rem; color: var(--textMuted); }
+.st-job-destinations { display: flex; flex-wrap: wrap; gap: .75rem; margin-top: .65rem; }
+.st-job-destinations > div > span { display: block; margin-bottom: .25rem; font-size: .8125rem; color: var(--textMuted); }
+.st-library .st-job-card .st-job-recorded { margin: .3rem 0 .6rem; font-size: .875rem; }
+.st-library [data-queued-job] { background: var(--accentSoft); }
+
+.st-intake-open { overflow: hidden; }
+.st-intake-drawer {
+    position: fixed; inset: 0 0 0 auto; width: min(100%, 700px); height: 100%; max-height: 100%;
+    max-width: 100%; margin: 0; padding: 0; color: var(--text); background: var(--surface);
+    border: 0; border-left: 1px solid var(--border); box-shadow: var(--shadowMd);
+}
+.st-intake-drawer[open] { display: flex; flex-direction: column; }
+.st-intake-drawer::backdrop { background: rgb(15 23 42 / .44); }
+.st-intake-header { padding: 1.25rem clamp(1rem, 4vw, 2rem); border-bottom: 1px solid var(--border); }
+.st-intake-header h2 { margin: 0; font-size: 1.5rem; }
+.st-intake-header .st-btn { font-size: 1.15rem; line-height: 1; }
+.st-intake-body { min-height: 0; overflow-y: auto; flex: 1; padding: 1rem clamp(1rem, 4vw, 2rem); }
+.st-intake-body .st-grid { display: grid; grid-template-columns: 1fr; gap: 1rem; }
+.st-intake-body .st-card { padding: 0; border: 0; box-shadow: none; }
+.st-intake-body .st-segmented { margin-bottom: 1rem; }
+.st-intake-body .st-segmented button, .st-library-filters button { white-space: normal; }
+.st-intake-body #folderProcessing { margin: 0; padding: 0; }
+.st-intake-body .st-dropzone { padding: 1.25rem; }
+.st-intake-body .st-queue-filename, .st-intake-preview { overflow-wrap: anywhere; }
+.st-intake-body .st-queue-item input[type="date"], .st-folder-files input[type="date"] { display: block; width: 100%; max-width: 12rem; margin: .3rem 0 0; padding: .35rem; }
+.st-output-options { padding: 0; border: 0; margin: 0; }
+.st-output-options legend { font-weight: 700; margin-bottom: .4rem; }
+.st-output-options label { display: block; margin-bottom: .4rem; }
+.st-output-options small { color: var(--textMuted); }
+.st-intake-preview { margin-top: 1rem; padding: .85rem 1rem; background: var(--surface2); border-radius: var(--radius); font-size: .875rem; }
+.st-intake-preview h3 { margin: 0 0 .5rem; font-size: .95rem; }
+.st-intake-preview p { margin: .25rem 0; }
+.st-intake-preview small { display: block; color: var(--textMuted); }
+.st-intake-preview > div + div { border-top: 1px solid var(--borderStrong); margin-top: .55rem; padding-top: .55rem; }
+.st-intake-footer { display: flex; flex-wrap: wrap; align-items: center; gap: .65rem; padding: 1rem clamp(1rem, 4vw, 2rem); border-top: 1px solid var(--border); }
+.st-intake-footer p { margin: 0; font-size: .875rem; }
+.st-library [hidden], .st-intake-drawer [hidden] { display: none !important; }
+@media (max-width: 850px) {
+    .st-library .st-jobs-table-wrap { display: none; }
+    .st-library .st-jobs-mobile { display: block; }
+    .st-library .st-jobs-header { align-items: stretch; }
+    .st-library .st-jobs-controls { flex-basis: auto; }
+}
+@media (max-width: 430px) {
+    .st-library-heading .st-btn { padding-inline: .65rem; font-size: .8125rem; }
+    .st-library .st-library-filters { width: 100%; }
+    .st-library .st-library-filters button { flex: 1 1 auto; padding-inline: .35rem; }
+}

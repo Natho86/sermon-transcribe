@@ -51,15 +51,15 @@ A powerful audio transcription application designed for processing sermon record
 
 Use **Reprocess** in the job actions menu to retranscribe the audio, clean and summarise the saved transcript with AI, or run both steps in order. AI cleanup uses the active provider in **Settings**.
 
-For audio uploads, select **Transcribe only** to generate a raw transcript and timestamps. Once the job completes, choose **Download transcript** from its **⋮** menu to save the text file.
+Open **Add recording** on **Recent sermons**. Choose an audio file, transcript file, or server folder, then check the expected outputs and deliveries before queueing. For audio, choose **Transcript only** or **Transcript and summary** and select M4A and FLAC independently. Open a sermon to review its **Overview**, **Transcript**, **Files**, or **Delivery**.
 
-Under **Jobs**, tick the completed sermons you want to delete and choose **Delete selected**. **Select all visible completed jobs** selects the current search and filter results. Selections are kept when you change filters. Confirming deletion removes each job's uploaded or imported files and its outputs from the server.
+Under **Recent sermons**, tick the completed sermons you want to delete and choose **Delete selected**. **Select all visible completed jobs** selects the current search and filter results. Selections are kept when you change filters. Confirming deletion removes each job's uploaded or imported files and its outputs from the server.
 
 Use **Download all** on a completed job to save its output files as a ZIP. To download several sermons in one ZIP, tick up to 10 completed jobs and choose **Download selected**. Each sermon has its own folder inside the archive.
 
 ### Process a server folder
 
-To enable **Process a folder**, mount your staging directory into the app container and set `SERMON_FOLDER_ROOT` to its path inside the container. A read-only mount is sufficient. For example, mount `/mnt/user/sermons/staging` as `/sermons` on Unraid and set `SERMON_FOLDER_ROOT=/sermons`. A Docker Compose override can supply the same settings:
+To enable the **Server folder** source, mount your staging directory into the app container and set `SERMON_FOLDER_ROOT` to its path inside the container. A read-only mount is sufficient. For example, mount `/mnt/user/sermons/staging` as `/sermons` on Unraid and set `SERMON_FOLDER_ROOT=/sermons`. A Docker Compose override can supply the same settings:
 
 ```yaml
 services:
@@ -70,7 +70,7 @@ services:
       - /mnt/user/sermons/staging:/sermons:ro
 ```
 
-In the dashboard, open **Process a folder** and navigate to a month such as `2026/01`. The scan lists that folder's sermons and groups files with the same base name. Check individual sermons or use **Select all sermons**. An action is available when every selected sermon has the source it needs.
+In **Add recording**, choose **Server folder** and navigate to a month such as `2026/01`. The scan lists that folder's sermons and groups files with the same base name. Check individual sermons or use **Select all sermons**. An action is available when every selected sermon has the source it needs.
 
 | Action | Required source | Files written |
 | --- | --- | --- |
@@ -81,7 +81,7 @@ In the dashboard, open **Process a folder** and navigate to a month such as `202
 
 WAVs are copied into the app's upload storage. A summary job also imports a matching WAV when one is available, so you can retranscribe it later. Results go into the standard output folder, and AI actions use the active provider in **Settings**.
 
-Folder jobs appear under **Jobs** with the same **⋮** menu as uploaded jobs. Review or edit the transcript, preview the available outputs, reprocess, or download the ZIP. Review, reprocessing, and deletion operate on the app's job files. If you use rclone, download the reviewed outputs before uploading them to your destination.
+Folder jobs appear under **Recent sermons** with the same **⋮** menu as uploaded jobs. Review or edit the transcript, preview the available outputs, reprocess, or download the ZIP. Review, reprocessing, and deletion operate on the app's job files. If you use rclone, download the reviewed outputs before uploading them to your destination.
 
 ## Configuration
 
@@ -130,7 +130,7 @@ The web app can archive processed sermons in a Google Workspace Shared Drive and
 
 1. Stop the current web container and back up its uploads, outputs, configuration, and deployment secrets. Preserve the existing `/app/uploads`, `/app/output`, and `/app/config` mounts and their contents. With Compose, the host directories are set by `UPLOAD_DIR`, `OUTPUT_DIR`, and `CONFIG_DIR`. With `docker run`, bind-mount the same paths and set `CONFIG_DIR=/app/config`.
 2. Rebuild with `docker compose up -d --build`, including your existing CPU or GPU Compose files. For Drive, add `-f docker-compose.storage.example.yml` after the base and any GPU file, or copy that example to a private Compose override. Set `SERMON_DRIVE_CREDENTIALS_HOST_FILE` to the real JSON file on the Docker host if it differs from the example.
-3. Set a strong `AUTH_PASSWORD`, keep a stable `SECRET_KEY` in private configuration, and set `SESSION_COOKIE_SECURE=true` when serving over HTTPS. Sign in with the configured account. Open **Storage**. Each integration can be enabled independently. Save the destination with automatic uploads cleared, test the saved connection, and manually distribute a completed test job. Enable automatic uploads after verifying the test results.
+3. Set a strong `AUTH_PASSWORD`, keep a stable `SECRET_KEY` in private configuration, and set `SESSION_COOKIE_SECURE=true` when serving over HTTPS. Sign in with the configured account. Open **Settings → Storage destinations**. Each integration can be enabled independently. Save the destination with automatic uploads cleared, test the saved connection, and manually distribute a completed test job. Enable automatic uploads after verifying the test results.
 4. SQLite state is created automatically under the existing config mount as `web-jobs.sqlite3`. Previous output directories are imported for downloads and optional manual distribution. Imported jobs are excluded from automatic retention until processed again. Older jobs are never uploaded merely because a provider was enabled.
 
 Use one web process per config volume on a local filesystem that supports SQLite WAL and file locks. An Unraid share should keep the database on local storage with working file locks. Stop the web process before backing up the full config, uploads, and outputs together, or use SQLite's backup API for a live database snapshot. Restore all three mounts together so job paths, checksums, and Drive ID reservations agree with the files. Keep the service account key and S3 secrets backed up separately from public artifacts. An interrupted upload or archive run is queued on restart. An interrupted transcription is marked failed and can be reprocessed using the saved source or summary checkpoint.

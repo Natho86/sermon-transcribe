@@ -1,132 +1,167 @@
 {% extends "base.html" %}
-{% block title %}Sermon distribution - Sermon Transcribe{% endblock %}
+{% block title %}{{ metadata.title }} · Sermon Transcribe{% endblock %}
 {% block head %}<link rel="stylesheet" href="{{ url_for('static', filename='css/storage.css') }}">{% endblock %}
 
-{% macro status_badge(status, label='') %}
+{% macro badge(status, label='') %}
 <span class="st-transfer-status" data-status="{{ status }}">{{ label or status | replace('_', ' ') | capitalize }}</span>
 {% endmacro %}
 
+{% macro delivery_file(filename, entry, review=false) %}
+<li class="st-delivery-file">
+    {% set name = filename | lower %}
+    {% set kind = 'Summary (.txt)' if name.endswith('_summary.txt') else 'Timestamps (.json)' if name.endswith('.json') else 'Transcript (.txt)' if name.endswith('.txt') else 'Original WAV' if name.endswith('.wav') else 'M4A audio' if name.endswith('.m4a') else 'FLAC audio' if name.endswith('.flac') else filename %}
+    <div class="st-delivery-file-head"><strong>{{ kind }}</strong>
+        {{ badge(entry.status or 'pending', 'Already present · verified' if entry.status == 'skipped' and entry.verified else 'Uploaded · verified' if entry.status == 'uploaded' and entry.verified else '') }}
+    </div>
+    <details class="st-transfer-details">
+        <summary>{{ 'Review' if review else 'File details' }}<span class="st-visually-hidden"> {{ filename }}</span></summary>
+        <dl>
+            <div><dt>Filename</dt><dd>{{ filename }}</dd></div>
+            {% if entry.path %}<div><dt>Destination</dt><dd><code>{{ entry.path }}</code></dd></div>{% endif %}
+            {% if entry.error %}<div><dt>Result</dt><dd>{{ 'An entry already exists at this destination. Its match was not verified.' if entry.status == 'conflict' and 'cannot be accepted as identical' in entry.error else entry.error }}</dd></div>{% endif %}
+            <div><dt>Attempts</dt><dd>{{ entry.attempts or 0 }}</dd></div>
+            {% if entry.verified %}<div><dt>Verification</dt><dd>Verified</dd></div>{% endif %}
+            {% if entry.remote_id %}<div><dt>Drive ID</dt><dd><code>{{ entry.remote_id }}</code></dd></div>{% endif %}
+            {% if entry.remote_sha256 or entry.remote_md5 %}<div><dt>Remote checksum</dt><dd><code>{{ ('SHA-256 ' ~ entry.remote_sha256) if entry.remote_sha256 else ('MD5 ' ~ entry.remote_md5) }}</code></dd></div>{% endif %}
+            {% if entry.sha256 %}<div><dt>Local SHA-256</dt><dd><code>{{ entry.sha256 }}</code></dd></div>{% endif %}
+            {% if entry.etag %}<div><dt>R2 ETag</dt><dd><code>{{ entry.etag }}</code></dd></div>{% endif %}
+        </dl>
+    </details>
+</li>
+{% endmacro %}
+
 {% block content %}
-{% set local_available = not (job.local_files_removed or job.local_cleanup_started) %}
+{% set available = not (job.local_files_removed or job.local_cleanup_started) %}
 <main class="st-page st-storage st-distribution-page" data-storage-csrf="{{ csrf }}">
+    <nav class="st-distribution-back" aria-label="Breadcrumb"><a href="{{ url_for('index') }}">Sermons</a> / {{ metadata.title }}</nav>
     <header class="st-distribution-heading">
-        <div>
-            <a class="st-distribution-back" href="{{ url_for('index') }}">← Dashboard</a>
-            <h1>{{ job.filename }}</h1>
+        <div><h1>{{ metadata.title }}</h1>
+            {% if metadata.recorded_label or metadata.speaker %}<p class="st-subtitle">{{ [metadata.recorded_label, metadata.speaker] | select | join(' · ') }}</p>{% endif %}
         </div>
-        {% if local_available and job.status == 'completed' %}
-        <a class="st-btn st-btn-secondary st-distribution-download" href="{{ url_for('download', job_id=job.job_id, file_type='all') }}">Download ZIP</a>
-        {% endif %}
+        {% if has_zip %}<a class="st-btn st-btn-secondary st-distribution-download" href="{{ url_for('download', job_id=job.job_id, file_type='all') }}">Download ZIP</a>{% endif %}
     </header>
-
-    {% if job.local_cleanup_started %}
-    <p class="st-distribution-notice">Local file retention has expired and cleanup is in progress.</p>
-    {% elif job.local_files_removed %}
-    <p class="st-distribution-notice">Local files expired. Upload the source again to regenerate download and distribution files.</p>
-    {% endif %}
-    {% if job.retention_error %}<p class="st-alert-error">{{ job.retention_error }}</p>{% endif %}
-    {% if job.distribution_blocked %}<p class="st-alert-error">{{ job.distribution_blocked }}</p>{% endif %}
-
-    <section class="st-card" aria-labelledby="processing-heading">
-        <div class="st-distribution-section-header">
-            <div>
-                <h2 id="processing-heading">Processing</h2>
-                <p>{{ job.message }}</p>
-            </div>
-            <label class="st-recording-date" for="recording-date">Recording date
-                <input class="st-input" id="recording-date" type="date" value="{{ job.sermon_date or '' }}" {{ 'disabled' if active or not local_available }}>
-            </label>
-        </div>
+    <nav class="st-page-tabs" aria-label="Sermon sections">
+        {% for name, label in [('overview', 'Overview'), ('transcript', 'Transcript'), ('files', 'Files'), ('delivery', 'Delivery')] %}
+        <a href="{{ url_for('sermon_detail', job_id=job.job_id, tab=name, provider=provider if name == 'delivery' else None) }}" {{ 'aria-current=page' if tab == name }}>{{ label }}</a>
+        {% endfor %}
+    </nav>
+    <section class="st-processing-banner" data-status="{{ job.status }}" aria-label="Processing status">
+        <strong>{{ activity.processing_label }}</strong>
+        {% if job.status != 'completed' and job.message %}<span>{{ job.message }}</span>{% endif %}
+        {% if job.status == 'processing' %}<progress max="100" value="{{ job.progress or 0 }}" aria-label="Processing progress"></progress>{% endif %}
+        {% if job.status in ('failed','cancelled') and available %}<a href="{{ url_for('index', reprocess=job.job_id) }}">Reprocess sermon</a>{% endif %}
+    </section>
+    {% if job.local_cleanup_started %}<p class="st-distribution-notice">Local file cleanup is in progress.</p>
+    {% elif not available %}<p class="st-distribution-notice">Local files expired. Upload the source again to regenerate them.</p>{% endif %}
+    {% if job.retention_error or job.distribution_blocked %}<p class="st-alert-error">{{ job.retention_error or job.distribution_blocked }}</p>{% endif %}
+    {% if job.processing_stages %}
+    <details class="st-processing-steps" {{ 'open' if job.status != 'completed' }}>
+        <summary>View processing steps</summary>
         <dl class="st-job-stages">
-            {% for stage, label in [('audio_conversion', 'Audio conversion'), ('transcription', 'Transcription'), ('transcript_processing', 'Transcript processing'), ('summary', 'Summary generation'), ('validation', 'Output verification')] %}
-            <div>
-                <dt>{{ label }}</dt>
-                <dd>{{ status_badge((job.processing_stages or {}).get(stage, '—')) }}</dd>
-            </div>
+            {% for key, label in [('audio_conversion','Audio conversion'),('transcription','Transcription'),('transcript_processing','Transcript processing'),('summary','Summary generation'),('validation','Output verification')] %}
+            <div><dt>{{ label }}</dt><dd>{{ badge(job.processing_stages.get(key, '—')) }}</dd></div>
             {% endfor %}
         </dl>
-    </section>
-
-    {% if active %}
-    <p class="st-distribution-notice" role="status" data-active-distribution>Uploading and checking files. Close any open verification details to resume automatic refresh.</p>
+    </details>
     {% endif %}
+    {% if activity.in_progress %}<span data-active-distribution hidden></span>{% endif %}
 
-    {% for name, label in providers.items() %}
-    {% set result = (job.distribution or {}).get(name, {}) %}
-    {% set status = result.status or ('ready' if settings[name].enabled else 'disabled') %}
-    <section class="st-card" aria-labelledby="{{ name }}-heading">
-        <div class="st-distribution-section-header">
-            <div>
-                <div class="st-provider-heading">
-                    <h2 id="{{ name }}-heading">{{ label }}</h2>
-                    {{ status_badge(status, 'Ready to distribute' if status == 'ready' else '') }}
-                </div>
-                {% if result.total_files %}
-                {% set complete = result.files.values() | selectattr('status', 'defined') | selectattr('status', 'in', ('uploaded', 'skipped')) | list | length %}
-                <div class="st-provider-progress">
-                    <progress value="{{ complete }}" max="{{ result.total_files }}" aria-label="{{ label }} file transfers"></progress>
-                    <span>{{ complete }} of {{ result.total_files }} files transferred or matched</span>
-                </div>
-                {% endif %}
-            </div>
-            {% if settings[name].enabled and job.status == 'completed' and local_available and not job.distribution_blocked and not active and result.status not in ('completed', 'skipped') %}
-            <button class="st-btn st-btn-primary" type="button" data-distribute="{{ name }}" data-job="{{ job.job_id }}">{{ 'Retry upload' if result else 'Distribute files' }}</button>
-            {% endif %}
+    {% if tab == 'overview' %}
+    {% set audio = 'm4a' if 'm4a' in files else 'original' if 'original' in files else 'flac' if 'flac' in files else '' %}
+    {% if audio %}
+    <section class="st-card"><h2>Recording</h2>
+        <audio controls preload="none" src="{{ url_for('stream_audio', job_id=job.job_id) if audio == 'original' else url_for('download', job_id=job.job_id, file_type=audio) }}"></audio>
+    </section>
+    {% endif %}
+    <section class="st-card st-sermon-reading">
+        {% if summary %}
+            {% for heading, content in summary %}<h2>{{ heading }}</h2><div class="st-stored-text">{{ content }}</div>{% endfor %}
+        {% else %}<h2>Summary</h2><p>No summary is available.</p>{% endif %}
+    </section>
+    {% elif tab == 'transcript' %}
+    <section class="st-card st-sermon-reading">
+        <div class="st-distribution-section-header"><h2>Transcript</h2>
+            {% if job.status == 'completed' and 'text' in files %}<a class="st-btn st-btn-secondary" href="{{ url_for('review', job_id=job.job_id) }}">Edit transcript</a>{% endif %}
         </div>
-        <p class="st-distribution-feedback" data-job-storage-message role="status"></p>
-        {% if result.error or result.message %}
-        <p class="st-distribution-notice">{{ result.error or result.message }}</p>
+        {% if 'raw' in files %}
+        <nav class="st-page-tabs" aria-label="Transcript versions">
+            <a href="{{ url_for('sermon_detail', job_id=job.job_id, tab='transcript') }}" {{ 'aria-current=page' if version == 'text' }}>Cleaned</a>
+            <a href="{{ url_for('sermon_detail', job_id=job.job_id, tab='transcript', version='raw') }}" {{ 'aria-current=page' if version == 'raw' }}>Original</a>
+        </nav>
         {% endif %}
-        {% if result.manifest and result.manifest != 'disabled' %}
-        <p class="st-manifest-status">Media manifest {{ status_badge(result.manifest) }}</p>
-        {% endif %}
-
-        {% if result.files %}
-        <ul class="st-transfer-list" aria-label="{{ label }} file results">
-            {% for filename, entry in result.files.items() %}
-            {% set folder, separator, remote_filename = (entry.path or filename).rpartition('/') %}
-            <li class="st-transfer-item">
-                <div class="st-transfer-row">
-                    <div class="st-transfer-file">
-                        <h3>{{ remote_filename }}</h3>
-                        {% if folder %}<p>{{ folder }}/</p>{% endif %}
-                    </div>
-                    <dl class="st-transfer-metadata">
-                        <div>
-                            <dt>Transfer</dt>
-                            <dd>{{ status_badge(entry.status or 'pending') }}</dd>
-                        </div>
-                        <div>
-                            <dt>Verification</dt>
-                            <dd>
-                                {% if entry.verified %}{{ status_badge('verified') }}
-                                {% elif entry.status == 'uploaded' %}{{ status_badge('disabled') }}
-                                {% else %}—{% endif %}
-                            </dd>
-                        </div>
-                        <div>
-                            <dt>Attempts</dt>
-                            <dd>{{ entry.attempts or 0 }}</dd>
-                        </div>
-                    </dl>
-                </div>
-                {% if entry.error %}<p class="st-transfer-error">{{ entry.error }}</p>{% endif %}
-                {% if entry.remote_id or entry.remote_sha256 or entry.remote_md5 %}
-                <details class="st-transfer-details">
-                    <summary>Verification details</summary>
-                    <dl>
-                        {% if entry.remote_id %}<div><dt>Drive ID</dt><dd><code>{{ entry.remote_id }}</code></dd></div>{% endif %}
-                        {% if entry.remote_sha256 %}<div><dt>SHA-256</dt><dd><code>{{ entry.remote_sha256 }}</code></dd></div>
-                        {% elif entry.remote_md5 %}<div><dt>MD5</dt><dd><code>{{ entry.remote_md5 }}</code></dd></div>{% endif %}
-                    </dl>
-                </details>
-                {% endif %}
-            </li>
+        {% if transcript %}<div class="st-stored-text">{{ transcript }}</div>{% else %}<p>No transcript is available.</p>{% endif %}
+        {% if truncated %}<p><a href="{{ url_for('download', job_id=job.job_id, file_type=version) }}">Download the full transcript</a></p>{% endif %}
+    </section>
+    {% elif tab == 'files' %}
+    <section class="st-card">
+        <h2>Files</h2>
+        {% if files %}
+        <ul class="st-sermon-files">
+            {% for kind, path in files.items() %}
+            <li><div><strong>{{ labels[kind] }}</strong><small>{{ path.name }}</small></div>
+                <a class="st-btn st-btn-secondary" href="{{ url_for('download', job_id=job.job_id, file_type=kind) }}">Download<span class="st-visually-hidden"> {{ labels[kind] }}</span></a></li>
             {% endfor %}
         </ul>
-        {% endif %}
+        {% else %}<p>No local files are available.</p>{% endif %}
     </section>
-    {% endfor %}
+    {% elif tab == 'delivery' %}
+    <section class="st-card" aria-labelledby="delivery-heading">
+        <h2 id="delivery-heading">Delivery</h2>
+        {% if provider %}
+        <nav class="st-page-tabs" aria-label="Delivery destinations">
+            {% for name, label in providers.items() %}
+            <a href="{{ url_for('sermon_detail', job_id=job.job_id, tab='delivery', provider=name) }}" {{ 'aria-current=page' if provider == name }}>{{ label }}</a>
+            {% endfor %}
+        </nav>
+        {% set result = (job.distribution or {}).get(provider, {}) %}
+        {% set counts = activity.delivery[provider] %}
+        {% set entries = result.get('files', {}).items() %}
+        {% set review_count = result.get('files', {}).values() | selectattr('status', 'defined') | selectattr('status', 'in', ('failed', 'conflict')) | list | length %}
+        <div class="st-distribution-section-header st-provider-toolbar">
+            <div>
+                {{ badge(counts.status, 'No delivery record' if counts.status == 'unrecorded' else '') }}
+                {% if counts.total %}<span class="st-delivery-count">{{ counts.completed }} of {{ counts.total }} transferred or matched</span>{% endif %}
+                {% if result.manifest and result.manifest != 'disabled' %}<p>Media manifest {{ badge(result.manifest) }}</p>{% endif %}
+            </div>
+            {% if settings[provider].enabled and job.status == 'completed' and available and not job.distribution_blocked and not active and result.status not in ('completed', 'skipped') %}
+            <button class="st-btn st-btn-primary" type="button" data-distribute="{{ provider }}" data-job="{{ job.job_id }}">{{ 'Retry ' if result else 'Deliver to ' }}{{ providers[provider] }}</button>
+            {% endif %}
+        </div>
+        {% if settings[provider].enabled and available %}
+        {% if date_locked %}
+        <input id="recording-date" type="hidden" value="{{ job.sermon_date or metadata.recorded }}">
+        {% else %}
+        <label class="st-recording-date" for="recording-date">Recording date
+            <input class="st-input" id="recording-date" type="date" value="{{ metadata.recorded }}" {{ 'disabled' if active }}>
+        </label>
+        {% endif %}
+        {% endif %}
+        <p class="st-distribution-feedback" data-job-storage-message role="status"></p>
+
+        {% if review_count %}
+        <div class="st-delivery-warning"><strong>{{ review_count }} {{ 'file needs' if review_count == 1 else 'files need' }} review</strong>
+            <p>Review each result before retrying {{ providers[provider] }}.</p></div>
+        <ul class="st-delivery-files">
+            {% for filename, entry in entries if entry.status in ('failed', 'conflict') %}{{ delivery_file(filename, entry, true) }}{% endfor %}
+        </ul>
+        {% elif result.error or result.message %}
+        <p class="st-distribution-notice">{{ result.error or result.message }}</p>
+        {% endif %}
+        {% if counts.completed %}
+        <details class="st-delivery-success"><summary>{{ counts.completed }} transferred or matched {{ 'file' if counts.completed == 1 else 'files' }}</summary>
+            <ul class="st-delivery-files">
+                {% for filename, entry in entries if entry.status in ('uploaded','skipped') %}{{ delivery_file(filename, entry) }}{% endfor %}
+            </ul>
+        </details>
+        {% endif %}
+        {% if entries | length > counts.completed + review_count %}
+        <ul class="st-delivery-files">
+            {% for filename, entry in entries if entry.status not in ('uploaded','skipped','failed','conflict') %}{{ delivery_file(filename, entry) }}{% endfor %}
+        </ul>
+        {% endif %}
+        {% else %}<p>No delivery record.</p>{% endif %}
+    </section>
+    {% endif %}
 </main>
 {% endblock %}
 {% block scripts %}<script src="{{ url_for('static', filename='js/storage.js') }}"></script>{% endblock %}
