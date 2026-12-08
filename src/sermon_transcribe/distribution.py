@@ -43,6 +43,12 @@ def managed_directory(root, job_id):
     return directory
 
 
+def summary_is_stale(job):
+    return bool(job.get("summary_path") and any(
+        job.get(flag) for flag in ("summary_stale", "summary_pending", "local_content_modified")
+    ))
+
+
 def job_artifacts(job, upload_root, output_root):
     job_id = job["job_id"]
     directories = [managed_directory(root, job_id) for root in (upload_root, output_root)]
@@ -52,7 +58,7 @@ def job_artifacts(job, upload_root, output_root):
         if candidate.is_file():
             audio = str(candidate)
     paths = [Path(job[field]) for field in OUTPUT_FIELDS
-             if job.get(field) and not (field == "summary_path" and job.get("summary_stale"))]
+             if job.get(field) and (field != "summary_path" or not summary_is_stale(job))]
     if audio:
         paths.insert(0, Path(audio))
     for path in dict.fromkeys(paths):

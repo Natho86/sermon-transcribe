@@ -1770,7 +1770,7 @@
                 <a href="/review/${job.job_id}">Review &amp; edit</a>
                 <a href="#" class="view-file" data-url="/download/${job.job_id}/text" data-type="text" data-job-id="${job.job_id}">View transcript</a>
                 ${job.json_url ? `<a href="#" class="view-file" data-url="/download/${job.job_id}/json" data-type="json" data-job-id="${job.job_id}">View JSON</a>` : ''}
-                ${job.summary_url ? `
+                ${job.summary_url && !job.summary_stale ? `
                     <a href="#" class="view-file" data-url="${job.summary_url}" data-type="summary" data-job-id="${job.job_id}">View summary</a>
                 ` : ''}
                 <div class="st-group-label">Download</div>
@@ -2224,7 +2224,7 @@
             reprocessAudio.disabled = !job.has_audio;
             reprocessAudioHint.hidden = job.has_audio;
             reprocessCleanup.checked = job.summary_pending || job.cleanup || (!job.has_audio && job.has_transcript);
-            reprocessLanguage.value = job.language || 'en';
+            reprocessLanguage.value = job.language === null ? 'auto' : job.language || 'en';
             if (!reprocessLanguage.value) reprocessLanguage.value = 'en';
             reprocessError.hidden = true;
             updateReprocessOptions();

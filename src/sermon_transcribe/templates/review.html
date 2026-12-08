@@ -245,7 +245,7 @@
                 <div class="rv-downloads">
                     <a href="/download/{{ job.job_id }}/text">Transcript (.txt)</a>
                     {% if job.json_url %}<a href="{{ job.json_url }}">Timestamps (.json)</a>{% endif %}
-                    {% if job.summary_url %}<a href="{{ job.summary_url }}">Summary (.txt)</a>{% endif %}
+                    {% if job.summary_url and not summary_stale %}<a id="summaryDownload" href="{{ job.summary_url }}">Summary (.txt)</a>{% endif %}
                     {% if job.m4a_url %}<a href="{{ job.m4a_url }}" download>Audio (.m4a)</a>{% endif %}
                     {% if job.flac_url %}<a href="{{ job.flac_url }}" download>Audio (.flac)</a>{% endif %}
                     <a href="#" id="downloadAllSidebarBtn">Download all files</a>
@@ -542,6 +542,7 @@
                 const data = await response.json();
 
                 if (response.ok) {
+                    if (data.summary_stale) document.getElementById('summaryDownload')?.remove();
                     originalContent = transcriptEditor.value;
                     updateStatus(true);
                     showNotification('Transcript saved successfully!');
@@ -582,6 +583,7 @@
                 const data = await response.json();
 
                 if (response.ok) {
+                    if (data.summary_stale) document.getElementById('summaryDownload')?.remove();
                     transcriptEditor.value = data.content;
                     originalContent = data.content;
                     updateStatus(true);
@@ -875,7 +877,7 @@
                             'Content-Type': 'application/json'
                         },
                         body: JSON.stringify({
-                            language: selectedLanguage === 'auto' ? null : selectedLanguage,
+                            language: selectedLanguage,
                             cleanup: doCleanup
                         })
                     });

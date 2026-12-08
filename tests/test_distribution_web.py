@@ -1,5 +1,6 @@
 import json
 import math
+import os
 import runpy
 import shutil
 import struct
@@ -15,6 +16,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from zipfile import ZipFile
 
+from sermon_transcribe import settings as ai_settings
 from sermon_transcribe.job_store import JobStore
 from sermon_transcribe.storage_config import DEFAULTS
 
@@ -37,8 +39,12 @@ class WebDistributionTests(unittest.TestCase):
                                                 self.root / "uploads", self.root / "output", True)
         for path in (self.worker.upload_root, self.worker.output_root):
             path.mkdir()
+        model_config = webapp.build_config(
+            model="base", device="cpu", compute_type=None, beam_size=5, language="en",
+            task="transcribe", vad_filter=True, cache_dir=self.root, hf_token=None,
+        )
         state = patch.multiple(webapp, jobs=self.jobs, distribution_worker=self.worker, chunked_uploads={},
-                               config=SimpleNamespace(language="en"))
+                               config=model_config)
         state.start()
         self.addCleanup(state.stop)
         config = patch.dict(webapp.app.config, {
@@ -46,6 +52,9 @@ class WebDistributionTests(unittest.TestCase):
         })
         config.start()
         self.addCleanup(config.stop)
+        keys = patch.object(ai_settings, "_config_path", self.root / "config" / "api_keys.json")
+        keys.start()
+        self.addCleanup(keys.stop)
         users = patch.dict(webapp.users, {"tester": "irrelevant"})
         users.start()
         self.addCleanup(users.stop)
@@ -132,6 +141,7 @@ class WebDistributionTests(unittest.TestCase):
             job_id = response.json["job_id"]
             job = self.wait_for_processing(job_id)
         transcribe.assert_called_once()
+        self.assertEqual(transcribe.call_args.kwargs["config"].language, "en")
         self.assertFalse(job.get("distribution"))
         self.assertEqual(job["sermon_date"], "2026-12-06")
         with self.client.get(f"/download/{job_id}/text") as result:
@@ -380,6 +390,111 @@ class WebDistributionTests(unittest.TestCase):
             self.assertEqual(self.client.post("/upload/start", json=body).status_code, 404)
             job = self.wait_for_processing("upload_test")
             self.assertEqual(job["sermon_date"], "2026-12-06")
+
+    def test_chunk_cleanup_removes_abandoned_uploads_and_preserves_active_ones(self):
+        now = time.time()
+        old = now - webapp.CHUNKED_UPLOAD_TIMEOUT - 10
+        for upload_id, total in (("partial", 2), ("ready", 1), ("recent", 2), ("assembling", 2),
+                                 ("restarted", 2), ("queued", 1)):
+            result = self.client.post("/upload/chunk", data={
+                "upload_id": upload_id, "filename": "sermon.wav", "chunk_index": 0, "total_chunks": total,
+                "chunk": (BytesIO(b"wav"), "sermon.wav"),
+            })
+            self.assertEqual(result.status_code, 200)
+            upload = webapp.chunked_uploads[upload_id]
+            if upload_id != "recent":
+                upload["last_activity"] = old
+            if upload_id == "assembling":
+                upload["assembling"] = True
+        with patch.object(webapp, "process_transcription"):
+            self.assertEqual(self.client.post("/upload/start", json={"upload_id": "queued"}).status_code, 200)
+        queued_dir = self.worker.upload_root / "queued"
+        os.utime(queued_dir / webapp.CHUNKED_UPLOAD_MARKER, (old, old))
+        os.utime(queued_dir, (old, old))
+        restarted_dir = self.worker.upload_root / "restarted"
+        os.utime(restarted_dir / webapp.CHUNKED_UPLOAD_MARKER, (old, old))
+        os.utime(restarted_dir, (old, old))
+        webapp.chunked_uploads.pop("restarted")
+        unrelated = self.worker.upload_root / "manual-recordings"
+        unrelated.mkdir()
+        os.utime(unrelated, (old, old))
+        legacy_upload = self.worker.upload_root / "upload_1733610000000_legacy"
+        legacy_upload.mkdir()
+        (legacy_upload / "sermon.wav").write_bytes(b"wav")
+        os.utime(legacy_upload, (old, old))
+
+        webapp.prune_abandoned_uploads()
+        self.assertEqual(set(webapp.chunked_uploads), {"recent", "assembling"})
+        self.assertEqual({path.name for path in self.worker.upload_root.iterdir()},
+                         {"recent", "assembling", "queued", "manual-recordings"})
+
+    def test_auto_detect_reaches_whisper_through_upload_and_reprocessing(self):
+        with patch.object(webapp, "transcribe_file", side_effect=self.fake_transcribe) as transcribe:
+            direct = self.upload(language="auto")
+            job_id = direct.json["job_id"]
+            self.assertEqual(self.wait_for_processing(job_id)["language"], "auto")
+            self.assertIsNone(transcribe.call_args.kwargs["config"].language)
+
+            chunk = self.client.post("/upload/chunk", data={
+                "upload_id": "auto_chunk", "filename": "sermon.wav", "chunk_index": 0, "total_chunks": 1,
+                "chunk": (BytesIO(self.recording()), "sermon.wav"),
+            })
+            self.assertEqual(chunk.status_code, 200)
+            queued = self.client.post("/upload/start", json={"upload_id": "auto_chunk", "language": "auto"})
+            self.assertEqual(queued.status_code, 200)
+            self.assertEqual(self.wait_for_processing("auto_chunk")["language"], "auto")
+            self.assertIsNone(transcribe.call_args.kwargs["config"].language)
+
+            for route, options in (
+                ("/api/reprocess/", {"retranscribe": True}),
+                ("/api/retranscribe/", {"language": None}),
+            ):
+                result = self.client.post(route + job_id, json=options)
+                self.assertEqual(result.status_code, 200)
+                self.assertEqual(self.wait_for_processing(job_id)["language"], "auto")
+                self.assertIsNone(transcribe.call_args.kwargs["config"].language)
+            self.assertEqual(transcribe.call_count, 4)
+
+    def test_stale_summary_is_hidden_in_detail_and_downloads_after_retranscription(self):
+        with patch.object(webapp, "transcribe_file", side_effect=self.fake_transcribe):
+            response = self.upload()
+            job_id = response.json["job_id"]
+            job = self.wait_for_processing(job_id)
+            summary = Path(job["text_path"]).with_name("sermon_summary.txt")
+            summary.write_text("Previously generated summary", encoding="utf-8")
+            job.update(summary_path=str(summary), summary_url=f"/download/{job_id}/summary")
+            with self.client.get(job["summary_url"]) as result:
+                self.assertEqual(result.data, b"Previously generated summary")
+            result = self.client.post(f"/api/reprocess/{job_id}", json={"retranscribe": True})
+            self.assertEqual(result.status_code, 200)
+            self.wait_for_processing(job_id)
+
+        self.assertTrue(summary.exists())
+        self.assertEqual(self.client.get(job["summary_url"]).status_code, 404)
+        self.assertNotIn("summary_url", self.client.get(f"/status/{job_id}").json)
+        self.assertIn(b"Reprocess the transcript to generate an updated summary",
+                      self.client.get(f"/sermons/{job_id}").data)
+        for endpoint in (f"/download/{job_id}/all", f"/download/selected?job_id={job_id}"):
+            with self.client.get(endpoint) as result, ZipFile(BytesIO(result.data)) as archive:
+                self.assertEqual(result.status_code, 200)
+                self.assertFalse(any(name.endswith(summary.name) for name in archive.namelist()))
+
+        client = Mock()
+        client.report.side_effect = nullcontext
+        with patch.object(webapp, "get_active_provider", return_value={"provider": "mock"}), \
+                patch.object(webapp, "job_ai_client", return_value=client), \
+                patch.object(webapp, "clean_transcript", return_value="Cleaned transcript."), \
+                patch.object(webapp, "summarize_transcript", return_value="Updated summary."):
+            response = self.client.post(f"/api/reprocess/{job_id}", json={"cleanup": True})
+            self.assertEqual(response.status_code, 200)
+            self.wait_for_processing(job_id)
+        with self.client.get(job["summary_url"]) as result:
+            self.assertEqual(result.data, b"Updated summary.\n")
+
+        edit = self.client.post(f"/api/transcript/{job_id}", json={"content": "Edited transcript."})
+        self.assertEqual(edit.status_code, 200)
+        self.assertTrue(edit.json["summary_stale"])
+        self.assertEqual(self.client.get(job["summary_url"]).status_code, 404)
 
     def test_worker_uses_saved_state_for_distribution_and_recovery(self):
         settings = deepcopy(DEFAULTS)

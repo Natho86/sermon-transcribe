@@ -76,6 +76,7 @@
     <section class="st-card st-sermon-reading">
         {% if summary %}
             {% for heading, content in summary %}<h2>{{ heading }}</h2><div class="st-stored-text">{{ content }}</div>{% endfor %}
+        {% elif summary_stale %}<h2>Summary</h2><p>Reprocess the transcript to generate an updated summary.</p>
         {% else %}<h2>Summary</h2><p>No summary is available.</p>{% endif %}
     </section>
     {% elif tab == 'transcript' %}

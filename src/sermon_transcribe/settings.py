@@ -1,9 +1,11 @@
 import json
 import os
+import stat
 import threading
 import urllib.error
 import urllib.request
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Optional
 from urllib.parse import urlsplit
 
@@ -26,18 +28,30 @@ def get_config_path() -> Path:
 def load_keys() -> dict:
     path = get_config_path()
     with _lock:
-        if path.exists():
+        try:
+            stream = path.open(encoding="utf-8")
+        except OSError:
+            return {"keys": []}
+        with stream:
+            if stat.S_IMODE(os.fstat(stream.fileno()).st_mode) != 0o600:
+                os.fchmod(stream.fileno(), 0o600)
             try:
-                return json.loads(path.read_text(encoding="utf-8"))
+                return json.load(stream)
             except (json.JSONDecodeError, OSError):
-                pass
-        return {"keys": []}
+                return {"keys": []}
 
 
 def save_keys(data: dict) -> None:
     path = get_config_path()
     with _lock:
-        path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as stream:
+            staged = Path(stream.name)
+            try:
+                json.dump(data, stream, indent=2)
+                stream.close()
+                staged.replace(path)
+            finally:
+                staged.unlink(missing_ok=True)
 
 
 def get_active_provider() -> Optional[dict]:

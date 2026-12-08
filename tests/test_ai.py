@@ -1,5 +1,6 @@
 import io
 import json
+import stat
 import tempfile
 import unittest
 from email.message import Message
@@ -29,6 +30,23 @@ def http_error(status, message, *, retry_after=None):
 
 
 class AITests(unittest.TestCase):
+    def test_saved_keys_are_private_and_failed_replacement_keeps_previous_keys(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "api_keys.json"
+            config = {"keys": [{"provider": "anthropic", "key": "example"}]}
+            path.write_text(json.dumps(config), encoding="utf-8")
+            path.chmod(0o644)
+            with patch.object(settings, "_config_path", path):
+                self.assertEqual(settings.load_keys(), config)
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+                settings.save_keys(config)
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+                with patch.object(Path, "replace", side_effect=OSError("simulated write failure")):
+                    with self.assertRaises(OSError):
+                        settings.save_keys({"keys": []})
+                self.assertEqual(settings.load_keys(), config)
+                self.assertEqual(list(path.parent.iterdir()), [path])
+
     def client(self, provider="openrouter", *, replies, limits=None, **kwargs):
         client = ai.AIClient(provider, "fixture-model", "fixture-secret", job_id="job-123", **kwargs)
         client.model_limits = limits or ai.ModelLimits()
